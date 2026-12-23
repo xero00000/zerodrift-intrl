@@ -17,9 +17,9 @@ Modern RLVR / GRPO post-training suffers from **training-inference drift**: roll
 Building on Keyao Zhang's *"INT4 Is All You Need"* ([arXiv:2612.34098v2](https://arxiv.org/abs/2612.34098)) — which showed that Radix-16 bit-plane slicing with `.s64` superaccumulation eliminates batch-size drift on Hopper (`sm_90`), where native `s4.s4` MMA was removed — we exploit an **Orphaned-ISA Arbitrage** on Turing (`sm_75`) and Ampere (`sm_80`/`sm_86`) GPUs, which **still possess dedicated native `s4.s4 -> .s32` Tensor Cores** (plus `2:4` structured-sparse `mma.sp.m16n8k128.s4` on Ampere):
 
 1. **Asymmetric Empirical-Law-1 Hot-Mask Radix-16 `s4.s4`:** Run `95–97%` of channels in single-plane native `s4.s4` and add a 2nd Radix-16 high plane ($16 \cdot X^{(1)}_{\text{hot}} W_{\text{hot}}^T$) **only** to the `~3–6%` hot outlier channels, plus a 2-plane Radix-16 `lm_head` ($W_0 + 16 W_1$) to prevent vocabulary logit collapse.
-2. **Zero-SFU Deterministic Integer Nonlinearities:** Replace every floating-point transcendental (`__rsqrtf`, `__expf`, `logf`) with exact `int64`/`int32` kernels (`exact_isqrt64` register-cached `Int-RMSNorm`, shared-memory LUT `Int-SiLU` / `Int-SwiGLU`, register-cached `Int-LogSoftmax`, and exact Q10 integer causal attention). Notably, `Int-RMSNorm` runs **`2.0×–2.3×` faster than PyTorch FP16 RMSNorm** with `0` cross-arch ULP error.
-3. **`ZeroDrift-IntRL`:** Heterogeneous multi-GPU GRPO with bit-exact cross-architecture rollout/learner log-probabilities (`Step-0 KL == 0.000000`) and 4:8-sparse `s4` QAT-STE shadow updates (`Logit Cosine = 0.99368`).
-4. **`BitPlane-QES`:** Zero-backprop, zero-optimizer-state evolutionary optimization using a native **Sub-LSB `±16^-1` Perturbation Plane** (`16 * X0 @ W0^T ± X0 @ E_eps^T` on the exact shared `4:8` sparsity mask `E_meta`), achieving **`87,039 tok/s` (`13.6×` FP16 GRPO)** across 3 heterogeneous GPUs with `0` backward passes.
+2. **Zero-SFU Deterministic Integer Nonlinearities & Fused KV-Cached Attention:** Replace every floating-point transcendental (`__rsqrtf`, `__expf`, `logf`) with exact `int64`/`int32` kernels (`exact_isqrt64` register-cached `Int-RMSNorm`, shared-memory LUT `Int-SiLU` / `Int-SwiGLU`, register-cached `Int-LogSoftmax`, and `O(1)`-memory fused `Int-CausalAttention` supporting KV-cache `q_offset` with `0` cross-arch difference between `sm_75 B=1` incremental decode and `sm_86 B=32` prefill). Notably, `Int-RMSNorm` runs **`2.0×–2.3×` faster than PyTorch FP16 RMSNorm** with `0` cross-arch ULP error.
+3. **`ZeroDrift-IntRL`:** Heterogeneous multi-GPU GRPO with bit-exact cross-architecture rollout/learner log-probabilities (`Step-0 KL == 0.000000`) and 4:8-sparse `s4` QAT-STE shadow updates (`Logit Cosine = 0.99368–0.99787`), beating FP16 GRPO wall-clock speed **`1.31×`** at `63.5M` scale.
+4. **`BitPlane-QES` & `BitPlane-QES v2`:** Zero-backprop, zero-FP32-master, zero-Adam evolutionary optimization using native **Sub-LSB `±16^-1` & Low-Rank (`r=4..8`) Perturbation Planes**, pure-integer `Q10` error-feedback + integer momentum (`β=0.75`), and **discrete `2:4` support-swap co-evolution**, achieving **`108,837 tok/s` (`59.1×` FP16 GRPO)** on a `63.5M` Transformer across all 3 heterogeneous GPUs concurrently with `0` backward passes.
 
 ```mermaid
 flowchart LR
@@ -98,6 +98,30 @@ All three arms start from the **exact same shared SubLN SFT checkpoint** (`Logit
 | **Arm B: `ZeroDrift-IntRL`** (80 steps, `B=128`) | **`28.9%`** (`+6.6 pp`, **beats FP16!**) | `21.09 s` (`5,827 tok/s`) | **`0.000000` (ALL 80 steps)** | **`0` BIT-EXACT** (`sm_75 == sm_86`) |
 | **Arm C: `BitPlane-QES`** (45 steps, **0 backprop**) | **`23.8%`** (`+1.5 pp` fwd-only) | `28.59 s` (**`87,039 tok/s`**, `13.6×` GRPO) | **`0.000000`** | **`0` BIT-EXACT**, `0` backward passes |
 
+### 5. Day-3 Scale-Up: `44M–254M` Cross-Arch Drift Cascade & `63.5M` 4-Number Countdown RLVR (`day3_scale_up.py`)
+
+#### 5a. Scaled Depth/Width Cross-Arch Drift & 64-Token Autoregressive Cascade (`D=1024, D_ff=2048, H=16, V=1024, T=128`)
+
+Comparing `RTX 2080 SUPER (sm_75, B=1, KV-cached)` vs. `RTX 3080 (sm_86, B=32, 2:4 sparse, split-K=4)` (telemetry in [`results/day3_scale_up_results.json`](results/day3_scale_up_results.json)):
+
+| Depth / Scale | FP16 `Step-0 KL` | FP16 `max\|Δlogp\|` | FP16 `max\|ρ-1\|` (GRPO Ratio Err) | FP16 Top-1 Flips | `ZeroDrift s4.s4` `KL` / `q16_diff` / Flips |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `L = 4` (`44.3M`) | `1.11e-04` | `0.138` nats | `3.7%` | `2 / 128` | **`0.000000` / `0` / `0`** |
+| `L = 12` (`128.3M`) | `1.63e-03` | `0.478` nats | `18.3%` | `2 / 128` *(**`50/64` greedy cascade diverge**, first@14!)* | **`0.000000` / `0` / `0`** *(**`0/64` cascade diverge!**)* |
+| `L = 24` (`254.1M`) | **`1.20e-02`** | **`1.229` nats** | **`46.4%`** *(breaks ±20% GRPO clip at Step 0!)* | **`11 / 128` (`8.6%`)** | **`0.000000` / `0` / `0`** |
+
+*Day-3 Kernel Bit-Exactness Gate: Fused `O(1)`-memory `int_causal_attention` (`sm_86 B=8 T=128` vs `sm_75 B=1` KV-cache) = **`0` diff**; `BitPlane-QES v2` Low-Rank `r=8` (`sm_86 sp24 sk=4` vs `sm_75 dense` vs CPU `int64`) = **`0` cross-arch / `0` antithetic symmetry / `0` CPU diff**.*
+
+#### 5b. Scaled `63.5M` (`6L × D=1024 × D_ff=2048`) 4-Number Countdown RLVR Showdown (`512` Held-Out Problems, `7`-Token Expressions)
+
+All three arms initialize from the identical 950-step SubLN SFT checkpoint (`FP16 = 15.4%`, `ZeroDrift s4 Sp2:4 = 16.2%`, **`Logit Cosine(STE, ZeroDrift) = 0.99787`**):
+
+| Arm (`63.5M` params) | Held-Out `pass@1` (512 Eval) | Train Reward | Wall Time & 3-GPU Throughput | Cross-Arch `Step-0 KL` | Highlights |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Arm A: `FP16 GRPO`** (80 steps, `B=128`) | `23.8%` (`+8.4 pp`) | `0.252 → 0.300` | `83.43 s` (`1,841 tok/s`) | `1.34e-06` (`max\|Δlp\| = 8.81e-02`) | Standard FP16 backprop |
+| **Arm B: `ZeroDrift-IntRL`** (80 steps, `B=128`) | **`21.9%`** (`+5.7 pp`) | `0.221 →` **`0.310`** | **`63.63 s` (`2,414 tok/s`, `1.31×` faster!)** | **`0.000000`** (`q16_diff = 0`) | **Faster than FP16 GRPO**, `sm_75 == sm_86` (`21.9% == 21.9%`) |
+| **Arm C: `BitPlane-QES v2`** (75 steps, `r=4`, **0 backprop**) | `16.4%` (`+0.2 pp`; `r=8` `17.4%` / `+1.2 pp`) | `0.282` final | `119.08 s` (**`108,837 tok/s`, `59.1×` GRPO!**) | **`0.000000`** (`q16_diff = 0`) | **0 backprop, 0 FP32 master weights, 0 Adam**, **`193,748` surgical `2:4` support swaps** |
+
 ---
 
 ## Quickstart & Reproducibility
@@ -124,6 +148,9 @@ python3 bench_s4_tops.py
 
 # 4. Day-2 Live 3-GPU RLVR Showdown + Depth-Scaling Drift Stress Test (requires >= 3 GPUs)
 python3 day2_rlvr_showdown.py
+
+# 5. Day-3 Scale-Up (44M-254M Drift Cascade + 63.5M 4-Number Countdown RLVR + BitPlane-QES v2)
+python3 day3_scale_up.py
 ```
 
 ---

@@ -1,0 +1,121 @@
+{
+  "day3_kernel_bitexact_gate": {
+    "int_causal_attention_cross_diff": 0,
+    "qes_v2_lowrank_cross_diff": 0,
+    "qes_v2_antithetic_sym_diff": 0,
+    "qes_v2_cpu_ref_diff": 0
+  },
+  "scaled_drift_and_speed": {
+    "drift_stress": [
+      {
+        "n_layers": 4,
+        "d_model": 1024,
+        "d_ff": 2048,
+        "params_m": 44.3,
+        "T": 128,
+        "fp16_kl": 0.00011128266487503424,
+        "fp16_max_dlp": 0.13785266876220703,
+        "fp16_max_ratio_err": 0.03694498538970947,
+        "fp16_top1_flips": 2,
+        "zerodrift_kl": 0.0,
+        "zerodrift_max_q16_diff": 0,
+        "zerodrift_top1_flips": 0
+      },
+      {
+        "n_layers": 12,
+        "d_model": 1024,
+        "d_ff": 2048,
+        "params_m": 128.3,
+        "T": 128,
+        "fp16_kl": 0.0016304992605000734,
+        "fp16_max_dlp": 0.47771263122558594,
+        "fp16_max_ratio_err": 0.1826244592666626,
+        "fp16_top1_flips": 2,
+        "zerodrift_kl": 0.0,
+        "zerodrift_max_q16_diff": 0,
+        "zerodrift_top1_flips": 0,
+        "cascade_64tok_fp16_mismatches": 50,
+        "cascade_64tok_fp16_first_div_step": 14,
+        "cascade_64tok_zerodrift_mismatches": 0
+      },
+      {
+        "n_layers": 24,
+        "d_model": 1024,
+        "d_ff": 2048,
+        "params_m": 254.1,
+        "T": 128,
+        "fp16_kl": 0.011969064362347126,
+        "fp16_max_dlp": 1.2291641235351562,
+        "fp16_max_ratio_err": 0.4636029005050659,
+        "fp16_top1_flips": 11,
+        "zerodrift_kl": 0.0,
+        "zerodrift_max_q16_diff": 0,
+        "zerodrift_top1_flips": 0
+      }
+    ],
+    "batched_forward_speed": [
+      {
+        "config": "12L_D1024_101M",
+        "fp16_ms": 33.6,
+        "zerodrift_ms": 83.86,
+        "fp16_tok_s": 121908.0,
+        "zerodrift_tok_s": 48845.0,
+        "speedup_vs_fp16": 0.4
+      },
+      {
+        "config": "4L_D2048_142M",
+        "fp16_ms": 28.81,
+        "zerodrift_ms": 56.57,
+        "fp16_tok_s": 142179.0,
+        "zerodrift_tok_s": 72401.0,
+        "speedup_vs_fp16": 0.51
+      }
+    ]
+  },
+  "task": "4_number_countdown_7tok_digits1to6",
+  "model_config": {
+    "n_layers": 6,
+    "d_model": 1024,
+    "d_ff": 2048,
+    "n_heads": 16,
+    "params_m": 63.5
+  },
+  "init_fp16_pass1": 0.154296875,
+  "init_zerodrift_pass1": 0.162109375,
+  "ste_zerodrift_logit_cosine": 0.9978712797164917,
+  "arm_a_fp16_grpo": {
+    "arm": "FP16_GRPO_52M",
+    "wall_s": 83.43058174199541,
+    "tok_per_s": 1841.0515280236177,
+    "mean_step0_kl": 1.3418612681448394e-06,
+    "max_lp_drift": 0.08814725279808044,
+    "init_rew": 0.251953125,
+    "final_rew": 0.2997656226158142,
+    "heldout_pass1": 0.23828125
+  },
+  "arm_b_zerodrift_intrl": {
+    "arm": "ZeroDrift_IntRL_52M",
+    "wall_s": 63.627135281974915,
+    "tok_per_s": 2414.064366080516,
+    "max_step0_kl": 0.0,
+    "max_q16_diff": 0,
+    "init_rew": 0.22109374403953552,
+    "final_rew": 0.3103124976158142,
+    "heldout_pass1": 0.21875,
+    "heldout_pass1_sm75": 0.21875
+  },
+  "arm_c_bitplane_qes_v2": {
+    "arm": "BitPlane_QES_v2_52M",
+    "wall_s": 119.07668894398375,
+    "tok_per_s": 108837.42330202567,
+    "init_rew": 0.3112022569444444,
+    "final_rew": 0.2660720486111111,
+    "heldout_pass1": 0.1640625,
+    "heldout_pass1_sm75": 0.1640625,
+    "backprop_passes": 0,
+    "fp32_master_weights": 0,
+    "total_24_support_swaps": 193748,
+    "total_s4_byte_flips": 2310593,
+    "lowrank_r": 4
+  }
+}

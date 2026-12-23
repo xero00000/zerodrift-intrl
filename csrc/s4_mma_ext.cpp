@@ -540,6 +540,99 @@ torch::Tensor int_logsoftmax(
     return out;
 }
 
+torch::Tensor int_causal_attention(
+    torch::Tensor Q_q10,
+    torch::Tensor K_q10,
+    torch::Tensor V_q12,
+    int64_t q_offset) {
+    TORCH_CHECK(Q_q10.is_cuda() && Q_q10.is_contiguous() && Q_q10.scalar_type() == torch::kInt64 && Q_q10.dim() == 4,
+                "Q_q10 must be 4D contiguous int64 CUDA tensor [B, H, T_q, 64]");
+    TORCH_CHECK(K_q10.is_cuda() && K_q10.is_contiguous() && K_q10.scalar_type() == torch::kInt64 && K_q10.dim() == 4,
+                "K_q10 must be 4D contiguous int64 CUDA tensor [B, H, T_kv, 64]");
+    TORCH_CHECK(V_q12.is_cuda() && V_q12.is_contiguous() && V_q12.scalar_type() == torch::kInt64 && V_q12.dim() == 4,
+                "V_q12 must be 4D contiguous int64 CUDA tensor [B, H, T_kv, 64]");
+    int B = (int)Q_q10.size(0);
+    int H = (int)Q_q10.size(1);
+    int T_q = (int)Q_q10.size(2);
+    int D_h = (int)Q_q10.size(3);
+    int T_kv = (int)K_q10.size(2);
+    TORCH_CHECK(D_h == 64 && K_q10.size(3) == 64 && V_q12.size(3) == 64, "head_dim must be 64");
+    TORCH_CHECK((int)K_q10.size(0) == B && (int)K_q10.size(1) == H &&
+                (int)V_q12.size(0) == B && (int)V_q12.size(1) == H && (int)V_q12.size(2) == T_kv,
+                "Q/K/V shape mismatch");
+    TORCH_CHECK(T_kv <= 1024, "int_causal_attention supports T_kv <= 1024");
+
+    c10::cuda::CUDAGuard guard(Q_q10.device());
+    int dev = Q_q10.device().index();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+
+    torch::Tensor out = torch::empty({B, H, T_q, 64},
+        torch::TensorOptions().dtype(torch::kInt64).device(Q_q10.device()));
+    int err = launch_int_causal_attention(
+        Q_q10.data_ptr<int64_t>(),
+        K_q10.data_ptr<int64_t>(),
+        V_q12.data_ptr<int64_t>(),
+        out.data_ptr<int64_t>(),
+        B, H, T_q, T_kv, (int)q_offset, dev, stream);
+    check_cuda_err(err, "launch_int_causal_attention");
+    return out;
+}
+
+torch::Tensor qes_generate_lowrank_rademacher(
+    int64_t rows, int64_t rank,
+    uint64_t seed, uint64_t step,
+    int64_t device_idx) {
+    TORCH_CHECK(rows > 0 && rank > 0 && rank <= 64, "Invalid rows/rank");
+    torch::Device device(torch::kCUDA, (int)device_idx);
+    c10::cuda::CUDAGuard guard(device);
+    int dev = (int)device_idx;
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+
+    torch::Tensor out = torch::empty({rows, rank},
+        torch::TensorOptions().dtype(torch::kInt8).device(device));
+    int err = launch_qes_generate_lowrank_rademacher(
+        seed, step, out.data_ptr<int8_t>(), (int)rows, (int)rank, dev, stream);
+    check_cuda_err(err, "launch_qes_generate_lowrank_rademacher");
+    return out;
+}
+
+torch::Tensor qes_lowrank_apply_i64(
+    torch::Tensor X0_packed,
+    torch::Tensor B_i8,
+    torch::Tensor A_i8,
+    torch::Tensor Y_base_i64,
+    int64_t shift_base,
+    int64_t sign) {
+    check_cuda_2d(X0_packed, torch::kUInt8, "X0_packed");
+    check_cuda_2d(B_i8, torch::kInt8, "B_i8");
+    check_cuda_2d(A_i8, torch::kInt8, "A_i8");
+    check_cuda_2d(Y_base_i64, torch::kInt64, "Y_base_i64");
+    int M = (int)X0_packed.size(0);
+    int K = (int)X0_packed.size(1) * 2;
+    int N = (int)Y_base_i64.size(1);
+    int rank = (int)B_i8.size(1);
+    TORCH_CHECK((int)B_i8.size(0) == K && (int)A_i8.size(0) == N && (int)A_i8.size(1) == rank &&
+                (int)Y_base_i64.size(0) == M, "Low-rank QES shape mismatch");
+
+    c10::cuda::CUDAGuard guard(X0_packed.device());
+    int dev = X0_packed.device().index();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+
+    auto i64_opts = torch::TensorOptions().dtype(torch::kInt64).device(X0_packed.device());
+    torch::Tensor Z = torch::empty({M, rank}, i64_opts);
+    torch::Tensor Y_out = torch::empty({M, N}, i64_opts);
+    int err = launch_qes_lowrank_apply_i64(
+        X0_packed.data_ptr<uint8_t>(),
+        B_i8.data_ptr<int8_t>(),
+        A_i8.data_ptr<int8_t>(),
+        Y_base_i64.data_ptr<int64_t>(),
+        Z.data_ptr<int64_t>(),
+        Y_out.data_ptr<int64_t>(),
+        M, N, K, rank, (int)shift_base, (int)sign, dev, stream);
+    check_cuda_err(err, "launch_qes_lowrank_apply_i64");
+    return Y_out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "Native sm_75 + sm_86 s4.s4->s32->s64 Tensor Core MMA & deterministic integer ops";
     m.def("s4_gemm_dense_sm86", &s4_gemm_dense_sm86,
@@ -581,4 +674,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("int_logsoftmax", &int_logsoftmax,
           "100% deterministic pure-integer LogSoftmax (Q10 logits -> Q16 logprobs)",
           py::arg("logits_i64"), py::arg("in_rshift") = 0);
+    m.def("int_causal_attention", &int_causal_attention,
+          "100% deterministic zero-SFU fused integer causal attention (D_h=64, supports KV-cache q_offset)",
+          py::arg("Q_q10"), py::arg("K_q10"), py::arg("V_q12"), py::arg("q_offset") = 0);
+    m.def("qes_generate_lowrank_rademacher", &qes_generate_lowrank_rademacher,
+          "BitPlane-QES v2 deterministic SplitMix64 low-rank Rademacher {-1,+1} factor generator",
+          py::arg("rows"), py::arg("rank"), py::arg("seed"), py::arg("step"), py::arg("device_idx") = 0);
+    m.def("qes_lowrank_apply_i64", &qes_lowrank_apply_i64,
+          "BitPlane-QES v2 exact int64 fused low-rank sub-LSB update (Y_base << shift) +/- (X0 @ B) @ A^T",
+          py::arg("X0_packed"), py::arg("B_i8"), py::arg("A_i8"), py::arg("Y_base_i64"),
+          py::arg("shift_base") = 5, py::arg("sign") = 1);
 }

@@ -160,6 +160,37 @@ int launch_int_logsoftmax(
     int device_id,
     cudaStream_t stream);
 
+int launch_int_causal_attention(
+    const int64_t* Q_q10,
+    const int64_t* K_q10,
+    const int64_t* V_q12,
+    int64_t* out_q12,
+    int B, int H, int T_q, int T_kv,
+    int q_offset,
+    int device_id,
+    cudaStream_t stream);
+
+int launch_qes_generate_lowrank_rademacher(
+    uint64_t seed,
+    uint64_t step,
+    int8_t* out_i8,
+    int rows, int rank,
+    int device_id,
+    cudaStream_t stream);
+
+int launch_qes_lowrank_apply_i64(
+    const uint8_t* X0_packed,
+    const int8_t* B_i8,
+    const int8_t* A_i8,
+    const int64_t* Y_base_i64,
+    int64_t* Z_scratch_i64,
+    int64_t* Y_out_i64,
+    int M, int N, int K, int rank,
+    int shift_base,
+    int sign,
+    int device_id,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

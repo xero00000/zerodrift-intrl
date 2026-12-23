@@ -771,6 +771,199 @@ __global__ void int_logsoftmax_general_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 8. 100% Deterministic Zero-SFU Fused Integer Causal Self-Attention (D_h=64)
+//    Zero [B,H,T,T,64] intermediate DRAM! Exact Q10->Q15->Q12, supports KV-cache!
+// ---------------------------------------------------------------------------
+
+__global__ void int_causal_attention_q10_q12_kernel(
+    const int64_t* __restrict__ Q_q10,
+    const int64_t* __restrict__ K_q10,
+    const int64_t* __restrict__ V_q12,
+    int64_t* __restrict__ out_q12,
+    int T_q, int T_kv, int q_offset) {
+    constexpr int kMaxT = 1024;
+    int bh = blockIdx.x / T_q;
+    int tq = blockIdx.x % T_q;
+    int max_k = q_offset + tq;
+    if (max_k >= T_kv) max_k = T_kv - 1;
+
+    const int64_t* q_row = Q_q10 + ((size_t)bh * T_q + tq) * 64;
+    const int64_t* K_bh  = K_q10 + (size_t)bh * T_kv * 64;
+    const int64_t* V_bh  = V_q12 + (size_t)bh * T_kv * 64;
+    int64_t* out_row     = out_q12 + ((size_t)bh * T_q + tq) * 64;
+
+    int tid = threadIdx.x; // 0..127 (4 warps)
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ uint32_t s_exp[257];
+    __shared__ int64_t  s_q[64];
+    __shared__ int32_t  s_scores[kMaxT];
+    __shared__ uint16_t s_p15[kMaxT];
+    __shared__ int64_t  s_wmax[4];
+    __shared__ uint64_t s_wsum[4];
+    __shared__ int64_t  s_row_max;
+    __shared__ uint64_t s_sum_exp;
+    __shared__ int64_t  s_acc[64];
+
+    s_exp[tid] = kLutExp2NegQ24[tid];
+    s_exp[tid + 128] = kLutExp2NegQ24[tid + 128];
+    if (tid == 0) s_exp[256] = kLutExp2NegQ24[256];
+    if (tid < 64) s_q[tid] = q_row[tid];
+    __syncthreads();
+
+    int64_t q0 = s_q[lane];
+    int64_t q1 = s_q[lane + 32];
+    int64_t w_max = INT64_MIN;
+
+    for (int s = wid; s <= max_k; s += 4) {
+        const int64_t* k_row = K_bh + (size_t)s * 64;
+        int64_t dot = q0 * k_row[lane] + q1 * k_row[lane + 32];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+        }
+        if (lane == 0) {
+            int64_t sc = clamp_i64((dot + 4096LL) >> 13, -1000000000LL, 1000000000LL);
+            s_scores[s] = (int32_t)sc;
+            if (sc > w_max) w_max = sc;
+        }
+    }
+    if (lane == 0) s_wmax[wid] = w_max;
+    __syncthreads();
+
+    if (tid == 0) {
+        int64_t rmax = INT64_MIN;
+        for (int w = 0; w < 4; ++w) {
+            if (s_wmax[w] > rmax) rmax = s_wmax[w];
+        }
+        s_row_max = rmax;
+    }
+    __syncthreads();
+    int64_t row_max = s_row_max;
+
+    uint64_t lsum = 0ULL;
+    for (int s = tid; s <= max_k; s += 128) {
+        uint32_t e24 = deterministic_exp_neg_q10_smem((int64_t)s_scores[s] - row_max, s_exp);
+        s_scores[s] = (int32_t)e24;
+        lsum += (uint64_t)e24;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lsum += __shfl_down_sync(0xFFFFFFFFu, lsum, off);
+    }
+    if (lane == 0) s_wsum[wid] = lsum;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t tot = 0ULL;
+        for (int w = 0; w < 4; ++w) tot += s_wsum[w];
+        if (tot < (1ULL << 24)) tot = (1ULL << 24);
+        s_sum_exp = tot;
+    }
+    __syncthreads();
+    uint64_t sum_exp = s_sum_exp;
+
+    for (int s = tid; s <= max_k; s += 128) {
+        uint64_t e24 = (uint64_t)(uint32_t)s_scores[s];
+        s_p15[s] = (uint16_t)((e24 << 15) / sum_exp);
+    }
+    __syncthreads();
+
+    int d = tid & 63;
+    int half = tid >> 6;
+    int64_t acc = 0;
+    for (int s = half; s <= max_k; s += 2) {
+        acc += (int64_t)s_p15[s] * V_bh[(size_t)s * 64 + d];
+    }
+    if (half == 1) s_acc[d] = acc;
+    __syncthreads();
+    if (half == 0) {
+        out_row[d] = (acc + s_acc[d]) >> 15;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. BitPlane-QES v2: Pure-Integer Low-Rank Sub-LSB Perturbation Kernels
+//    Exact int64 Y_out = (Y_base << shift_base) + sign * (X0 @ B) @ A^T
+// ---------------------------------------------------------------------------
+
+__global__ void qes_generate_lowrank_rademacher_kernel(
+    uint64_t seed,
+    uint64_t step,
+    int8_t* __restrict__ out_i8,
+    int rows, int rank) {
+    int64_t total = (int64_t)rows * rank;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int r = (int)(idx / rank);
+    int c = (int)(idx % rank);
+    uint64_t h = splitmix64(seed ^ (step * 0x517cc1b727220a95ULL) ^ ((uint64_t)r << 16) ^ (uint64_t)c);
+    out_i8[idx] = (h & 1ULL) ? (int8_t)1 : (int8_t)(-1);
+}
+
+__global__ void qes_lowrank_z_kernel(
+    const uint8_t* __restrict__ X0_packed,
+    const int8_t* __restrict__ B_i8,
+    int64_t* __restrict__ Z_i64,
+    int M, int K, int rank) {
+    int m = blockIdx.x;
+    int r = blockIdx.y;
+    if (m >= M || r >= rank) return;
+
+    int K_bytes = K >> 1;
+    const uint8_t* x_row = X0_packed + (size_t)m * K_bytes;
+
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    __shared__ int64_t s_sum[8];
+
+    int64_t acc = 0;
+    for (int kb = tid; kb < K_bytes; kb += 256) {
+        uint8_t b = x_row[kb];
+        int8_t v0 = static_cast<int8_t>(b << 4) >> 4;
+        int8_t v1 = static_cast<int8_t>(b) >> 4;
+        int k0 = kb << 1;
+        acc += (int64_t)v0 * (int64_t)B_i8[(size_t)k0 * rank + r];
+        acc += (int64_t)v1 * (int64_t)B_i8[(size_t)(k0 + 1) * rank + r];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }
+    if (lane == 0) s_sum[wid] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        int64_t tot = 0;
+        for (int w = 0; w < 8; ++w) tot += s_sum[w];
+        Z_i64[(size_t)m * rank + r] = tot;
+    }
+}
+
+__global__ void qes_lowrank_fuse_kernel(
+    const int64_t* __restrict__ Z_i64,
+    const int8_t* __restrict__ A_i8,
+    const int64_t* __restrict__ Y_base_i64,
+    int64_t* __restrict__ Y_out_i64,
+    int M, int N, int rank,
+    int shift_base, int sign) {
+    int64_t total = (int64_t)M * N;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int m = (int)(idx / N);
+    int n = (int)(idx % N);
+    const int64_t* z_row = Z_i64 + (size_t)m * rank;
+    const int8_t*  a_row = A_i8  + (size_t)n * rank;
+    int64_t eps = 0;
+    for (int r = 0; r < rank; ++r) {
+        eps += z_row[r] * (int64_t)a_row[r];
+    }
+    int64_t base = Y_base_i64[idx] << shift_base;
+    Y_out_i64[idx] = (sign >= 0) ? (base + eps) : (base - eps);
+}
+
 } // anonymous namespace
 
 // ---------------------------------------------------------------------------
@@ -925,5 +1118,56 @@ extern "C" int launch_int_logsoftmax(
         int_logsoftmax_general_kernel<<<M, 256, 0, stream>>>(
             logits_i64, logprobs_q16, M, V, in_rshift);
     }
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_int_causal_attention(
+    const int64_t* Q_q10,
+    const int64_t* K_q10,
+    const int64_t* V_q12,
+    int64_t* out_q12,
+    int B, int H, int T_q, int T_kv,
+    int q_offset,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int num_blocks = B * H * T_q;
+    int_causal_attention_q10_q12_kernel<<<num_blocks, 128, 0, stream>>>(
+        Q_q10, K_q10, V_q12, out_q12, T_q, T_kv, q_offset);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_qes_generate_lowrank_rademacher(
+    uint64_t seed,
+    uint64_t step,
+    int8_t* out_i8,
+    int rows, int rank,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int64_t total = (int64_t)rows * rank;
+    qes_generate_lowrank_rademacher_kernel<<<(int)((total + 255) / 256), 256, 0, stream>>>(
+        seed, step, out_i8, rows, rank);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_qes_lowrank_apply_i64(
+    const uint8_t* X0_packed,
+    const int8_t* B_i8,
+    const int8_t* A_i8,
+    const int64_t* Y_base_i64,
+    int64_t* Z_scratch_i64,
+    int64_t* Y_out_i64,
+    int M, int N, int K, int rank,
+    int shift_base,
+    int sign,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    dim3 grid_z(M, rank);
+    qes_lowrank_z_kernel<<<grid_z, 256, 0, stream>>>(X0_packed, B_i8, Z_scratch_i64, M, K, rank);
+    int64_t total = (int64_t)M * N;
+    qes_lowrank_fuse_kernel<<<(int)((total + 255) / 256), 256, 0, stream>>>(
+        Z_scratch_i64, A_i8, Y_base_i64, Y_out_i64, M, N, rank, shift_base, sign);
     return (int)cudaGetLastError();
 }

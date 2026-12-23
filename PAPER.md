@@ -87,7 +87,7 @@ To eliminate every hardware floating-point SFU while maintaining near-exact isom
 
 - **`Int-RMSNorm` (`exact_isqrt64` + single-pass register cache for $D \le 4096$):** Computes exact integer `uint64` sum-of-squares, normalizes via bit-exact Newton-Raphson `exact_isqrt64`, and outputs unit-RMS `Q2` activations (`out_rshift=22`, scale `4`), so cold `[-8, 7]` covers `[-2.0σ, +1.75σ]` unclipped and hot `[-128, 119]` covers `[-32σ, +29.75σ]`. Single-pass register caching cuts DRAM traffic `3×`, making `Int-RMSNorm` **`2.0×–2.3×` faster than PyTorch FP16 RMSNorm**.
 - **Exact Scaled Integer Linears:** For weight scale $s_w$ and input format `Q2`, each linear layer stores a single integer multiplier $m_{Q16} = \operatorname{round}(s_w \cdot 2^{Q_{\text{out}} - 2 + 16})$ and computes $y_{Q_{\text{out}}} = (y_{\text{raw}} \cdot m_{Q16} + 2^{15}) \gg 16$ cleanly in `int64` (`Q10` for $Q, K, \text{gate}, \text{up}, \text{logits}$; `Q12` for $V, O, \text{down}$, matching the `Q12` residual stream).
-- **Exact Integer Causal Attention (`head_dim = 64`):** Since $\sqrt{64} = 8 = 2^3$ is an exact power of two, $(Q_{Q10} \cdot K_{Q10}^T + 2^{12}) \gg 13$ produces exact `Q10` scaled attention scores, followed by `Int-LogSoftmax` (`Q16`), linear-interpolated `int64` LUT `exp` (`Q15`), and `(P_q15 @ V_q12) >> 15` (`Q12`).
+- **Fused Zero-SFU `Int-CausalAttention` (`head_dim = 64`, `O(1)` DRAM, KV-cache exact):** Since $\sqrt{64} = 8 = 2^3$ is an exact power of two, our custom CUDA kernel `int_causal_attention` computes `(Q_q10 · K_q10^T + 4096) >> 13` in registers via warp butterfly reductions, applies shared-memory `kLutExp2NegQ24` + exact `uint64` integer normalization `p_q15 = (e_q24 << 15) / sum_exp`, and accumulates `(Σ p_q15 · V_q12) >> 15` directly into `Q12` with zero `[B, H, T, T, 64]` intermediate memory and exact `q_offset` KV-cache parity (`max_abs_diff == 0` between `sm_86` `B=8, T=128` prefill and `sm_75` `B=1, T_q=1` incremental decode).
 - **`Int-SiLU`, `Int-SwiGLU`, and `Int-LogSoftmax`:** Powered by shared-memory integer LUTs (`kLutSigmoidQ15`, `kLutExp2NegQ24`, `kLutLog2OnePlusQ16`) eliminating `__constant__` bank serialization. With `Q10` inputs, `Int-SwiGLU(..., in_rshift=0, out_rshift=8)` produces exact `Q12` MLP activations (`~0.05%` error vs. `float64`).
 
 ### 3.4 `ZeroDrift-IntRL` (QAT-STE Heterogeneous GRPO)
@@ -95,11 +95,11 @@ To eliminate every hardware floating-point SFU while maintaining near-exact isom
 In `ZeroDrift-IntRL`, rollout workers (`sm_75` dense `B=2`, `sm_86` 2:4 sparse `B=32..64`) and the batched learner (`sm_86` 2:4 sparse `B=128, split-K=4`) all execute `ZeroDriftCausalLM` (`Step-0 KL == 0.000000`). Policy gradients flow into FP32 latent shadow weights via an exact 4:8-sparse `s4` straight-through estimator (STE) surrogate whose forward logits align with `ZeroDriftCausalLM` to **`0.99368` cosine similarity**:
 $$\log \pi_{\text{STE}} = \log \pi_{\text{surr}} + \operatorname{sg}\!\big(\log \pi_{\text{ZeroDrift}} - \log \pi_{\text{surr}}\big).$$
 
-### 3.5 `BitPlane-QES` (Zero-Backprop Sub-LSB `±16^-1` Evolutionary Strategies)
+### 3.5 `BitPlane-QES` & `BitPlane-QES v2` (Zero-Backprop, Zero-FP32-Master Evolutionary Strategies)
 
 Standard black-box ES struggles on 4-bit quantized weights because flipping an integer LSB (`±1`) is a `~14%` relative shock. `BitPlane-QES` resolves this via a native **`16^-1` Sub-LSB Perturbation Plane** (`qes_generate_perturbation_s4` using stateless `splitmix64` masked directly by `E_meta`):
 $$Y_{\text{pert},16} = 16 \cdot \operatorname{MMA}_{s4}(X^{(0)}, W^T) \pm \operatorname{MMA}_{s4}(X^{(0)}, E_\varepsilon^T), \qquad y_{Q_{\text{out}}} = (Y_{\text{pert},16} \cdot m_{Q16} + 2^{19}) \gg 20.$$
-All 4 sub-LSB bits survive through the exact Q16 rescaling, antithetic pairs $(+\varepsilon, -\varepsilon)$ satisfy $(Y_+ + Y_-) \equiv 32 \cdot Y_{\text{base}}$ bit-for-bit across `sm_75` and `sm_86`, and workers communicate **only `(seed, scalar_fitness)`** across GPUs with **zero backward passes and zero optimizer states**.
+In **`BitPlane-QES v2`**, we eliminate both the second full GEMM and all FP32 master weights via three upgrades: (1) **Low-Rank Sub-LSB Perturbations** (`qes_lowrank_apply_i64`, $Y_{\text{pert}} = (Y_{\text{base}} \ll s) \pm (X^{(0)} B) A^T$ with deterministic `splitmix64` Rademacher factors $A \in \{\pm 1\}^{N \times r}, B \in \{\pm 1\}^{K \times r}$, preserving exact antithetic symmetry $Y_+ + Y_- \equiv 2 (Y_{\text{base}} \ll s)$ across `sm_75` and `sm_86` while cutting ES variance by $\sim 100\times$); (2) a **Pure-Integer `Q10` Error-Feedback Accumulator + Integer Momentum** ($M \leftarrow M - (M \gg 2) + \Delta_{Q10}$, zero FP32 weights or Adam states); and (3) **Discrete `2:4` Support-Swap Co-Evolution**, allowing pruned pairs in every 8-weight `4:8` block to accumulate low-rank reward signal and organically swap into `E_meta`.
 
 ---
 
@@ -150,13 +150,33 @@ Key observations:
 1. **ZeroDrift beats FP16 GRPO:** Despite `4`-bit weights and `50%` `2:4` structured sparsity, `ZeroDrift-IntRL` achieves the highest held-out accuracy (`28.9%` vs. `27.3%`) while asserting `max_q16_diff == 0` and `Step-0 KL == 0.000000` across `RTX 2080 SUPER (sm_75, B=2)` and `RTX 3080 (sm_86, B=128, split-K=4)` on all 80 steps—and identical held-out accuracy on both architectures (`28.9% == 28.9%`).
 2. **BitPlane-QES climbs forward-only at `13.6×` throughput:** Without a single backward pass or Adam state, `BitPlane-QES` evaluates `2.49M` rollout tokens in `28.6 s` (`87,039 tok/s` across all 3 GPUs) and lifts held-out `pass@1` from `22.3%` to `23.8%` (`sm_75 == sm_86`).
 
+### 4.5 Day-3 Scale-Up: `44M–254M` Cross-Arch Drift Cascade & `63.5M` 4-Number Countdown RLVR (`day3_scale_up.py`)
+
+Scaling depth (`L = 4, 12, 24`), width (`D = 1024, D_ff = 2048, H = 16, V = 1024`), and sequence length (`T = 128`) under trained-LLM logit scales reveals severe floating-point breakdown between `RTX 2080 SUPER (sm_75, B=1)` and `RTX 3080 (sm_86, B=32)`:
+
+| Model Scale (`D=1024, T=128`) | FP16 `Step-0 KL` | FP16 `max\|Δlogp\|` | FP16 `max\|ρ-1\|` | FP16 Top-1 Flips | `ZeroDrift s4.s4` (`KL` / `q16_diff` / Flips) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `L = 4` (`44.3M`) | `1.11e-04` | `0.138` nats | `3.7%` | `2 / 128` | **`0.000000` / `0` / `0`** |
+| `L = 12` (`128.3M`) | `1.63e-03` | `0.478` nats | `18.3%` | `2 / 128` (`50/64` greedy cascade diverge, `first@14`) | **`0.000000` / `0` / `0`** (`0/64` cascade diverge) |
+| `L = 24` (`254.1M`) | **`1.20e-02`** | **`1.229` nats** | **`46.4%`** | **`11 / 128` (`8.6%`)** | **`0.000000` / `0` / `0`** |
+
+At `L = 24` (`254.1M` params), FP16 Step-0 importance-ratio error reaches **`46.4%`**—exceeding GRPO's standard `±20%` clip bound before a single gradient update occurs—and at `L = 12` (`128.3M`), a single ULP tie-flip at token 14 cascades into **`50 / 64` (`78%`) diverged tokens**. `ZeroDrift s4.s4` maintains **`Step-0 KL == 0.000000`, `max_q16_diff == 0`, `0` flips, and `0 / 64` trajectory divergences**.
+
+On the scaled **`63.5M`-parameter (`6L × D=1024 × D_ff=2048`) 4-Number Countdown-Arithmetic RLVR task** (`7`-token expressions `w op1 x op2 y op3 z`, `648` candidate trees/problem, `512` held-out problems; shared 950-step SFT base: FP16 `15.4%`, ZeroDrift `s4 Sp2:4` `16.2%`, **`Logit Cosine(STE, ZeroDrift) = 0.99787`**):
+
+| Arm (`63.5M` params) | Held-Out `pass@1` | Final Train Rew | Wall Time & 3-GPU Throughput | Cross-Arch `Step-0 KL` | Key Property |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Arm A: `FP16 GRPO`** (80 steps) | `23.8%` (`+8.4 pp`) | `0.300` | `83.43 s` (`1,841 tok/s`) | `1.34e-06` (`max\|Δlp\| = 8.81e-02`) | Standard FP16 backprop |
+| **Arm B: `ZeroDrift-IntRL`** (80 steps) | **`21.9%`** (`+5.7 pp`) | **`0.310`** | **`63.63 s` (`2,414 tok/s`, `1.31×` faster!)** | **`0.000000`** (`q16_diff = 0`) | **Beats FP16 GRPO wall-clock `1.31×`**; `sm_75 == sm_86` |
+| **Arm C: `BitPlane-QES v2`** (75 steps, `r=4`) | `16.4%` (`+0.2 pp`; `r=8` `17.4%` / `+1.2 pp`) | `0.282` | `119.08 s` (**`108,837 tok/s`, `59.1×` GRPO**) | **`0.000000`** (`q16_diff = 0`) | **0 backprop, 0 FP32 master, 0 Adam**, `193,748` `2:4` swaps |
+
 ---
 
 ## 5. Limitations, Honest Boundaries & Future Work
 
 1. **ISA Boundary (`sm_75` / `sm_80` / `sm_86`):** Native `s4.s4` Tensor Core instructions do not exist on Ada (`sm_89`), Hopper (`sm_90`), or Blackwell (`sm_100`). On those architectures, the exact same zero-SFU bit-exact contract can be executed on `s8.s8` Tensor Cores at half peak `s4` TOPS, or on heterogeneous Turing/Ampere worker pools.
-2. **Model Scale:** Our Day-2 RLVR showdown validates end-to-end convergence on a 2-layer `d=512` SubLN causal Transformer (`~4.2M` parameters) and depth-scaling drift up to `L=12`. Scaling `ZeroDrift-IntRL` and `BitPlane-QES` to `7B–35B` MoE models (e.g., paired with `ese-moe-trainer` and `ESE` speculative rollout engines) requires fused `s4.s4` KV-cache attention kernels and MoE expert-grouped `s4` dispatch.
-3. **ES Variance at High Dimension:** `BitPlane-QES` achieves `13.6×` higher token throughput and `0` activation VRAM, but black-box ES gradient variance scales with perturbed parameter count. Combining `BitPlane-QES` with low-rank LoRA / router-only / final-block subspaces is a natural next step for large-model zero-backprop RLVR.
+2. **Prefill vs. Rollout Speed & Large-Model Scaling:** While `ZeroDrift-IntRL` beats `FP16 GRPO` **`1.31×`** in end-to-end 3-GPU RLVR wall-clock at `63.5M` (`63.6 s` vs. `83.4 s`) thanks to `4×` smaller 4-bit KV-cached rollout weights, full-sequence prefill (`B=32, T=128`) currently runs at `0.40×–0.51×` FP16 SDPA due to un-fused Python `int64` rescaling/transpose ops between layers. Fusing the Q16 scale/shift epilogue into `s4_mma_gemm.cu` and adding expert-grouped `s4` dispatch are direct next steps for `7B–35B` MoE models.
+3. **Black-Box ES Variance at `63.5M` Scale:** `BitPlane-QES v2` reaches **`108,837 tok/s` (`59.1×` FP16 GRPO)** with `0` backward passes and `0` FP32 weights while evolving `193K–1.04M` discrete `2:4` support swaps, but even with rank-`4`/`8` subspace perturbations on a `63.5M` model, black-box ES trails backprop GRPO in sample efficiency (`+0.2` to `+1.2 pp` vs. `+5.7` to `+8.4 pp` over 75 steps). Combining `BitPlane-QES v2` with longer horizons (`10×` more ES steps at `59×` speed), dense verifier shaping, or router-only MoE adaptation remains compelling future work.
 
 ---
 
