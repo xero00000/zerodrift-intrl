@@ -1,0 +1,929 @@
+#include "s4_mma_kernels.h"
+#include "s4_luts.cuh"
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+namespace {
+
+__device__ __forceinline__ int clamp_i32(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+__device__ __forceinline__ int64_t clamp_i64(int64_t v, int64_t lo, int64_t hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+__device__ __forceinline__ int clz64_u(uint64_t x) {
+    return __clzll(static_cast<long long>(x));
+}
+
+__device__ __forceinline__ uint64_t exact_isqrt64(uint64_t n) {
+    if (n == 0ULL) return 0ULL;
+    int shift = (63 - clz64_u(n)) >> 1;
+    uint64_t x = 1ULL << (shift + 1);
+    while (true) {
+        uint64_t y = (x + n / x) >> 1;
+        if (y >= x) return x;
+        x = y;
+    }
+}
+
+__device__ __forceinline__ uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+// ---------------------------------------------------------------------------
+// 1. Dense s4 pack / unpack
+// ---------------------------------------------------------------------------
+
+__global__ void pack_s4_dense_kernel(
+    const int8_t* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    int64_t num_bytes) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_bytes) return;
+    int8_t v0 = src[idx * 2 + 0];
+    int8_t v1 = src[idx * 2 + 1];
+    dst[idx] = (static_cast<uint8_t>(v0) & 0x0Fu) | ((static_cast<uint8_t>(v1) & 0x0Fu) << 4);
+}
+
+__global__ void unpack_s4_dense_kernel(
+    const uint8_t* __restrict__ src,
+    int8_t* __restrict__ dst,
+    int64_t num_bytes) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_bytes) return;
+    uint8_t b = src[idx];
+    dst[idx * 2 + 0] = static_cast<int8_t>(b << 4) >> 4;
+    dst[idx * 2 + 1] = static_cast<int8_t>(b) >> 4;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Empirical Law 1 Radix-16 Hot-Mask Bit-Plane Slicer & Group Gather
+// ---------------------------------------------------------------------------
+
+__global__ void slice_radix16_base_kernel(
+    const int32_t* __restrict__ X_i32,
+    const uint8_t* __restrict__ is_hot_group,
+    uint8_t* __restrict__ X0_packed,
+    int M, int K) {
+    int K_bytes = K >> 1;
+    int64_t total_bytes = (int64_t)M * K_bytes;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_bytes) return;
+
+    int m = (int)(idx / K_bytes);
+    int kb = (int)(idx % K_bytes);
+    int k0 = kb << 1;
+    bool hot = (is_hot_group[k0 >> 3] != 0);
+
+    int32_t a = X_i32[(size_t)m * K + k0];
+    int32_t b = X_i32[(size_t)m * K + k0 + 1];
+
+    int x0_a, x0_b;
+    if (hot) {
+        int a_c = clamp_i32(a, -128, 119);
+        int b_c = clamp_i32(b, -128, 119);
+        int x1_a = clamp_i32((a_c + 8) >> 4, -8, 7);
+        int x1_b = clamp_i32((b_c + 8) >> 4, -8, 7);
+        x0_a = a_c - (x1_a << 4);
+        x0_b = b_c - (x1_b << 4);
+    } else {
+        x0_a = clamp_i32(a, -8, 7);
+        x0_b = clamp_i32(b, -8, 7);
+    }
+    X0_packed[idx] = (uint8_t)((x0_a & 0x0F) | ((x0_b & 0x0F) << 4));
+}
+
+__global__ void slice_radix16_hot_kernel(
+    const int32_t* __restrict__ X_i32,
+    const int32_t* __restrict__ hot_group_idx,
+    uint8_t* __restrict__ X1_hot_packed,
+    int M, int K, int K_hot) {
+    int Kh_bytes = K_hot >> 1;
+    int64_t total_bytes = (int64_t)M * Kh_bytes;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_bytes) return;
+
+    int m = (int)(idx / Kh_bytes);
+    int hb = (int)(idx % Kh_bytes);
+    int orig_g = hot_group_idx[hb >> 2];
+    int k0 = (orig_g << 3) + ((hb & 3) << 1);
+
+    int32_t a = clamp_i32(X_i32[(size_t)m * K + k0], -128, 119);
+    int32_t b = clamp_i32(X_i32[(size_t)m * K + k0 + 1], -128, 119);
+    int x1_a = clamp_i32((a + 8) >> 4, -8, 7);
+    int x1_b = clamp_i32((b + 8) >> 4, -8, 7);
+    X1_hot_packed[idx] = (uint8_t)((x1_a & 0x0F) | ((x1_b & 0x0F) << 4));
+}
+
+__global__ void gather_s4_groups_kernel(
+    const uint8_t* __restrict__ W_packed,
+    const int32_t* __restrict__ hot_group_idx,
+    uint8_t* __restrict__ W_hot_packed,
+    int N, int K, int K_hot) {
+    int K_bytes = K >> 1;
+    int Kh_bytes = K_hot >> 1;
+    int num_hg = K_hot >> 3;
+    int64_t total_groups = (int64_t)N * num_hg;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_groups) return;
+
+    int n = (int)(idx / num_hg);
+    int hg = (int)(idx % num_hg);
+    int orig_g = hot_group_idx[hg];
+
+    const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(W_packed + (size_t)n * K_bytes + (orig_g << 2));
+    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(W_hot_packed + (size_t)n * Kh_bytes + (hg << 2));
+    *dst_u32 = *src_u32;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Exact NVIDIA PTX sm_86 Pair-Wise 4:8 Sparse Compressor
+// ---------------------------------------------------------------------------
+
+__global__ void pack_s4_sparse_24_kernel(
+    const int8_t* __restrict__ W_i8,
+    uint8_t* __restrict__ W_comp,
+    uint32_t* __restrict__ E_meta,
+    uint8_t* __restrict__ W_dense_pruned,
+    int N, int K) {
+    int num_k64 = K >> 6;
+    int64_t total_blocks = (int64_t)N * num_k64;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_blocks) return;
+
+    int n = (int)(idx / num_k64);
+    int bk64 = (int)(idx % num_k64);
+    int k_base = bk64 << 6;
+
+    const int8_t* row_in = W_i8 + (size_t)n * K + k_base;
+    uint8_t* comp_out = W_comp + (size_t)n * (K >> 2) + (bk64 << 4);
+    uint8_t* dense_out = W_dense_pruned + (size_t)n * (K >> 1) + (bk64 << 5);
+
+    uint32_t e_word = 0u;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int8_t v[8];
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            v[t] = static_cast<int8_t>(clamp_i32((int)row_in[j * 8 + t], -8, 7));
+        }
+        int score[4];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            int a = (int)v[2 * p], b = (int)v[2 * p + 1];
+            score[p] = (a < 0 ? -a : a) + (b < 0 ? -b : b);
+        }
+
+        int best0 = 0;
+        for (int p = 1; p < 4; ++p) if (score[p] > score[best0]) best0 = p;
+        int best1 = (best0 == 0) ? 1 : 0;
+        for (int p = 0; p < 4; ++p) if (p != best0 && score[p] > score[best1]) best1 = p;
+        int p0 = (best0 < best1) ? best0 : best1;
+        int p1 = (best0 < best1) ? best1 : best0;
+
+        uint8_t byte_p0 = (uint8_t)((v[2 * p0] & 0x0F) | ((v[2 * p0 + 1] & 0x0F) << 4));
+        uint8_t byte_p1 = (uint8_t)((v[2 * p1] & 0x0F) | ((v[2 * p1 + 1] & 0x0F) << 4));
+
+        comp_out[j * 2 + 0] = byte_p0;
+        comp_out[j * 2 + 1] = byte_p1;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            dense_out[j * 4 + p] = (p == p0) ? byte_p0 : ((p == p1) ? byte_p1 : 0u);
+        }
+        e_word |= (static_cast<uint32_t>((p1 << 2) | p0) << (j * 4));
+    }
+
+    int n16 = n >> 4;
+    int r16 = n & 15;
+    int lane = ((r16 & 7) << 2) | ((bk64 & 1) << 1) | (r16 >> 3);
+    E_meta[((size_t)n16 * (K >> 7) + (bk64 >> 1)) * 32 + lane] = e_word;
+}
+
+// ---------------------------------------------------------------------------
+// 4. BitPlane-QES Deterministic Sub-LSB 16^-1 Perturbation Generator
+// ---------------------------------------------------------------------------
+
+__global__ void qes_generate_perturbation_s4_kernel(
+    uint64_t seed,
+    uint64_t step,
+    int max_mag,
+    const uint32_t* __restrict__ E_meta_optional,
+    uint8_t* __restrict__ E_dense_packed,
+    uint8_t* __restrict__ E_comp_optional,
+    int N, int K) {
+    int num_k64 = K >> 6;
+    int64_t total_blocks = (int64_t)N * num_k64;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_blocks) return;
+
+    int n = (int)(idx / num_k64);
+    int bk64 = (int)(idx % num_k64);
+    uint8_t* dense_out = E_dense_packed + (size_t)n * (K >> 1) + (bk64 << 5);
+    uint8_t* comp_out = E_comp_optional ? (E_comp_optional + (size_t)n * (K >> 2) + (bk64 << 4)) : nullptr;
+
+    uint32_t e_word = 0u;
+    if (E_meta_optional != nullptr) {
+        int n16 = n >> 4;
+        int r16 = n & 15;
+        int lane = ((r16 & 7) << 2) | ((bk64 & 1) << 1) | (r16 >> 3);
+        e_word = E_meta_optional[((size_t)n16 * (K >> 7) + (bk64 >> 1)) * 32 + lane];
+    }
+
+    int span = 2 * max_mag + 1;
+    uint64_t base_key = seed ^ (step * 0x517cc1b727220a95ULL) ^ ((uint64_t)n << 32) ^ ((uint64_t)bk64 << 8);
+
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint64_t h = splitmix64(base_key + (uint64_t)j);
+        int8_t vals[8];
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            uint32_t r = (uint32_t)((h >> (t * 8)) & 0xFFu);
+            vals[t] = (max_mag == 1)
+                ? ((r & 1u) ? (int8_t)1 : (int8_t)(-1))
+                : (int8_t)((int)(r % (uint32_t)span) - max_mag);
+        }
+
+        if (E_meta_optional != nullptr) {
+            uint32_t meta4 = (e_word >> (j * 4)) & 0xFu;
+            int p0 = (int)(meta4 & 3u);
+            int p1 = (int)((meta4 >> 2) & 3u);
+            uint8_t bp0 = (uint8_t)((vals[2 * p0] & 0x0F) | ((vals[2 * p0 + 1] & 0x0F) << 4));
+            uint8_t bp1 = (uint8_t)((vals[2 * p1] & 0x0F) | ((vals[2 * p1 + 1] & 0x0F) << 4));
+            if (comp_out != nullptr) {
+                comp_out[j * 2 + 0] = bp0;
+                comp_out[j * 2 + 1] = bp1;
+            }
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                dense_out[j * 4 + p] = (p == p0) ? bp0 : ((p == p1) ? bp1 : 0u);
+            }
+        } else {
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                dense_out[j * 4 + p] = (uint8_t)((vals[2 * p] & 0x0F) | ((vals[2 * p + 1] & 0x0F) << 4));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. 100% Deterministic Pure-Integer RMSNorm (ZERO Float SFUs!)
+//    Single-pass register-cached fast path for D <= 4096 (3x less DRAM traffic!)
+//    100% bit-exact identical to multi-pass general D path!
+// ---------------------------------------------------------------------------
+
+__global__ void int_rmsnorm_regcache_kernel(
+    const int64_t* __restrict__ x_i64,
+    const int32_t* __restrict__ gamma_q12,
+    int32_t* __restrict__ out_i32,
+    int M, int D,
+    uint64_t eps_int,
+    int out_rshift) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+
+    const int64_t* row_in = x_i64 + (size_t)m * D;
+    int32_t* row_out = out_i32 + (size_t)m * D;
+
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    constexpr int NUM_WARPS = 8;
+
+    __shared__ uint64_t s_red[NUM_WARPS];
+    __shared__ int s_x_shift;
+    __shared__ int s_pre_shift;
+    __shared__ int s_post_shift_m12;
+    __shared__ uint64_t s_inv_rms_q28;
+
+    // Single coalesced DRAM read into registers (up to 16 elements/thread for D <= 4096)
+    int64_t regs[16];
+    int count = 0;
+    uint64_t local_max = 0ULL;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int d = tid + i * 256;
+        if (d < D) {
+            int64_t v = row_in[d];
+            regs[i] = v;
+            count = i + 1;
+            uint64_t av = (v < 0) ? (uint64_t)(-(v + 1)) + 1ULL : (uint64_t)v;
+            if (av > local_max) local_max = av;
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        uint64_t o = __shfl_down_sync(0xFFFFFFFFu, local_max, off);
+        if (o > local_max) local_max = o;
+    }
+    if (lane == 0) s_red[wid] = local_max;
+    __syncthreads();
+    if (tid == 0) {
+        uint64_t rmax = 0ULL;
+        for (int w = 0; w < NUM_WARPS; ++w) if (s_red[w] > rmax) rmax = s_red[w];
+        int msb = (rmax == 0ULL) ? 0 : (63 - clz64_u(rmax));
+        s_x_shift = (msb > 20) ? (msb - 20) : 0;
+    }
+    __syncthreads();
+    int x_shift = s_x_shift;
+
+    // Pass 2 purely in registers: exact uint64 sum of squares
+    uint64_t local_sum_sq = 0ULL;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < count) {
+            int64_t vs = regs[i] >> x_shift;
+            uint64_t av = (vs < 0) ? (uint64_t)(-vs) : (uint64_t)vs;
+            local_sum_sq += av * av;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_sum_sq += __shfl_down_sync(0xFFFFFFFFu, local_sum_sq, off);
+    }
+    if (lane == 0) s_red[wid] = local_sum_sq;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t sum_sq = 0ULL;
+        for (int w = 0; w < NUM_WARPS; ++w) sum_sq += s_red[w];
+
+        uint64_t mean_sq = sum_sq / (uint64_t)D + (eps_int > 0ULL ? eps_int : 1ULL);
+        int msb = 63 - clz64_u(mean_sq);
+        int diff = msb - 28;
+        int k = (diff >= 0) ? (diff >> 1) : -((-diff + 1) >> 1);
+        uint64_t norm_msq = (k >= 0) ? (mean_sq >> (2 * k)) : (mean_sq << (-2 * k));
+        if (norm_msq == 0ULL) norm_msq = 1ULL;
+        uint64_t rms_norm = exact_isqrt64(norm_msq);
+        if (rms_norm == 0ULL) rms_norm = 1ULL;
+        uint64_t inv_rms_q28 = (1ULL << 28) / rms_norm;
+
+        int pre_shift = (k > 8) ? (k - 8) : 0;
+        int post_shift_m12 = (28 + k - pre_shift) - 12;
+        s_pre_shift = pre_shift;
+        s_post_shift_m12 = post_shift_m12;
+        s_inv_rms_q28 = inv_rms_q28;
+    }
+    __syncthreads();
+
+    int pre_shift = s_pre_shift;
+    int post_shift_m12 = s_post_shift_m12;
+    int64_t inv_rms_q28 = (int64_t)s_inv_rms_q28;
+    int64_t round_bias = (out_rshift > 0) ? (1LL << (out_rshift - 1)) : 0LL;
+
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int d = tid + i * 256;
+        if (d < D) {
+            int64_t xs = regs[i] >> x_shift;
+            int64_t x_pre = xs >> pre_shift;
+            int64_t norm_q12 = (x_pre * inv_rms_q28) >> post_shift_m12;
+            int64_t prod_q24 = norm_q12 * (int64_t)gamma_q12[d];
+            int64_t y = (out_rshift > 0) ? ((prod_q24 + round_bias) >> out_rshift) : prod_q24;
+            row_out[d] = (int32_t)clamp_i64(y, -2147483647LL, 2147483647LL);
+        }
+    }
+}
+
+__global__ void int_rmsnorm_general_kernel(
+    const int64_t* __restrict__ x_i64,
+    const int32_t* __restrict__ gamma_q12,
+    int32_t* __restrict__ out_i32,
+    int M, int D,
+    uint64_t eps_int,
+    int out_rshift) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+
+    const int64_t* row_in = x_i64 + (size_t)m * D;
+    int32_t* row_out = out_i32 + (size_t)m * D;
+
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    constexpr int NUM_WARPS = 8;
+
+    __shared__ uint64_t s_red[NUM_WARPS];
+    __shared__ int s_x_shift;
+    __shared__ int s_pre_shift;
+    __shared__ int s_post_shift_m12;
+    __shared__ uint64_t s_inv_rms_q28;
+
+    uint64_t local_max = 0ULL;
+    for (int d = tid; d < D; d += 256) {
+        int64_t v = row_in[d];
+        uint64_t av = (v < 0) ? (uint64_t)(-(v + 1)) + 1ULL : (uint64_t)v;
+        if (av > local_max) local_max = av;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        uint64_t o = __shfl_down_sync(0xFFFFFFFFu, local_max, off);
+        if (o > local_max) local_max = o;
+    }
+    if (lane == 0) s_red[wid] = local_max;
+    __syncthreads();
+    if (tid == 0) {
+        uint64_t rmax = 0ULL;
+        for (int w = 0; w < NUM_WARPS; ++w) if (s_red[w] > rmax) rmax = s_red[w];
+        int msb = (rmax == 0ULL) ? 0 : (63 - clz64_u(rmax));
+        s_x_shift = (msb > 20) ? (msb - 20) : 0;
+    }
+    __syncthreads();
+    int x_shift = s_x_shift;
+
+    uint64_t local_sum_sq = 0ULL;
+    for (int d = tid; d < D; d += 256) {
+        int64_t vs = row_in[d] >> x_shift;
+        uint64_t av = (vs < 0) ? (uint64_t)(-vs) : (uint64_t)vs;
+        local_sum_sq += av * av;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_sum_sq += __shfl_down_sync(0xFFFFFFFFu, local_sum_sq, off);
+    }
+    if (lane == 0) s_red[wid] = local_sum_sq;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t sum_sq = 0ULL;
+        for (int w = 0; w < NUM_WARPS; ++w) sum_sq += s_red[w];
+        uint64_t mean_sq = sum_sq / (uint64_t)D + (eps_int > 0ULL ? eps_int : 1ULL);
+        int msb = 63 - clz64_u(mean_sq);
+        int diff = msb - 28;
+        int k = (diff >= 0) ? (diff >> 1) : -((-diff + 1) >> 1);
+        uint64_t norm_msq = (k >= 0) ? (mean_sq >> (2 * k)) : (mean_sq << (-2 * k));
+        if (norm_msq == 0ULL) norm_msq = 1ULL;
+        uint64_t rms_norm = exact_isqrt64(norm_msq);
+        if (rms_norm == 0ULL) rms_norm = 1ULL;
+        uint64_t inv_rms_q28 = (1ULL << 28) / rms_norm;
+        int pre_shift = (k > 8) ? (k - 8) : 0;
+        int post_shift_m12 = (28 + k - pre_shift) - 12;
+        s_pre_shift = pre_shift;
+        s_post_shift_m12 = post_shift_m12;
+        s_inv_rms_q28 = inv_rms_q28;
+    }
+    __syncthreads();
+
+    int pre_shift = s_pre_shift;
+    int post_shift_m12 = s_post_shift_m12;
+    int64_t inv_rms_q28 = (int64_t)s_inv_rms_q28;
+    int64_t round_bias = (out_rshift > 0) ? (1LL << (out_rshift - 1)) : 0LL;
+
+    for (int d = tid; d < D; d += 256) {
+        int64_t xs = row_in[d] >> x_shift;
+        int64_t x_pre = xs >> pre_shift;
+        int64_t norm_q12 = (x_pre * inv_rms_q28) >> post_shift_m12;
+        int64_t prod_q24 = norm_q12 * (int64_t)gamma_q12[d];
+        int64_t y = (out_rshift > 0) ? ((prod_q24 + round_bias) >> out_rshift) : prod_q24;
+        row_out[d] = (int32_t)clamp_i64(y, -2147483647LL, 2147483647LL);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. 100% Deterministic Pure-Integer SiLU & SwiGLU (Shared-Memory LUT + int4!)
+//    Eliminates 32-way __constant__ serialization!
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ int32_t deterministic_silu_q10_smem(
+    int32_t x_q10, const uint16_t* __restrict__ s_sig) {
+    int32_t sig_q15;
+    if (x_q10 <= -8192) {
+        sig_q15 = 0;
+    } else if (x_q10 >= 8192) {
+        sig_q15 = 32768;
+    } else {
+        int32_t shifted = x_q10 + 8192;
+        int32_t idx = shifted >> 6;
+        int32_t frac = shifted & 63;
+        int32_t s0 = (int32_t)s_sig[idx];
+        int32_t s1 = (int32_t)s_sig[idx + 1];
+        sig_q15 = s0 + (((s1 - s0) * frac) >> 6);
+    }
+    return (int32_t)(((int64_t)x_q10 * (int64_t)sig_q15 + (1LL << 14)) >> 15);
+}
+
+__global__ void int_silu_vec4_kernel(
+    const int32_t* __restrict__ x_q10,
+    int32_t* __restrict__ out_q10,
+    int64_t numel) {
+    __shared__ uint16_t s_sig[257];
+    if (threadIdx.x < 256) s_sig[threadIdx.x] = kLutSigmoidQ15[threadIdx.x];
+    if (threadIdx.x == 0) s_sig[256] = kLutSigmoidQ15[256];
+    __syncthreads();
+
+    int64_t vec_idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t base = vec_idx << 2;
+    if (base + 3 < numel) {
+        int4 v = *reinterpret_cast<const int4*>(x_q10 + base);
+        int4 o;
+        o.x = deterministic_silu_q10_smem(v.x, s_sig);
+        o.y = deterministic_silu_q10_smem(v.y, s_sig);
+        o.z = deterministic_silu_q10_smem(v.z, s_sig);
+        o.w = deterministic_silu_q10_smem(v.w, s_sig);
+        *reinterpret_cast<int4*>(out_q10 + base) = o;
+    } else {
+        for (int64_t i = base; i < numel && i < base + 4; ++i) {
+            out_q10[i] = deterministic_silu_q10_smem(x_q10[i], s_sig);
+        }
+    }
+}
+
+__global__ void int_swiglu_smem_kernel(
+    const int64_t* __restrict__ gate_i64,
+    const int64_t* __restrict__ up_i64,
+    int32_t* __restrict__ out_i32,
+    int64_t numel,
+    int in_rshift,
+    int out_rshift) {
+    __shared__ uint16_t s_sig[257];
+    if (threadIdx.x < 256) s_sig[threadIdx.x] = kLutSigmoidQ15[threadIdx.x];
+    if (threadIdx.x == 0) s_sig[256] = kLutSigmoidQ15[256];
+    __syncthreads();
+
+    int64_t vec_idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t base = vec_idx << 1;
+    int64_t round_bias = (out_rshift > 0) ? (1LL << (out_rshift - 1)) : 0LL;
+
+    if (base + 1 < numel) {
+        longlong2 gv = *reinterpret_cast<const longlong2*>(gate_i64 + base);
+        longlong2 uv = *reinterpret_cast<const longlong2*>(up_i64 + base);
+        int32_t g0 = (int32_t)clamp_i64(gv.x >> in_rshift, -1048576LL, 1048576LL);
+        int32_t u0 = (int32_t)clamp_i64(uv.x >> in_rshift, -1048576LL, 1048576LL);
+        int32_t g1 = (int32_t)clamp_i64(gv.y >> in_rshift, -1048576LL, 1048576LL);
+        int32_t u1 = (int32_t)clamp_i64(uv.y >> in_rshift, -1048576LL, 1048576LL);
+        int64_t p0 = (int64_t)deterministic_silu_q10_smem(g0, s_sig) * (int64_t)u0;
+        int64_t p1 = (int64_t)deterministic_silu_q10_smem(g1, s_sig) * (int64_t)u1;
+        int64_t y0 = (out_rshift > 0) ? ((p0 + round_bias) >> out_rshift) : p0;
+        int64_t y1 = (out_rshift > 0) ? ((p1 + round_bias) >> out_rshift) : p1;
+        int2 o = make_int2((int32_t)clamp_i64(y0, -2147483647LL, 2147483647LL),
+                           (int32_t)clamp_i64(y1, -2147483647LL, 2147483647LL));
+        *reinterpret_cast<int2*>(out_i32 + base) = o;
+    } else if (base < numel) {
+        int32_t g0 = (int32_t)clamp_i64(gate_i64[base] >> in_rshift, -1048576LL, 1048576LL);
+        int32_t u0 = (int32_t)clamp_i64(up_i64[base] >> in_rshift, -1048576LL, 1048576LL);
+        int64_t p0 = (int64_t)deterministic_silu_q10_smem(g0, s_sig) * (int64_t)u0;
+        int64_t y0 = (out_rshift > 0) ? ((p0 + round_bias) >> out_rshift) : p0;
+        out_i32[base] = (int32_t)clamp_i64(y0, -2147483647LL, 2147483647LL);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. 100% Deterministic Pure-Integer LogSoftmax (Shared-Memory LUT + RegCache!)
+//    Single-pass DRAM read for V <= 4096 (3x less DRAM traffic!) + zero const serialization!
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ uint32_t deterministic_exp_neg_q10_smem(
+    int64_t d_q10, const uint32_t* __restrict__ s_exp) {
+    if (d_q10 <= -16384LL) return 0u;
+    uint64_t u_q10 = (uint64_t)(-d_q10);
+    uint64_t t_q16 = (u_q10 * 94548ULL) >> 10;
+    uint32_t k = (uint32_t)(t_q16 >> 16);
+    if (k >= 24u) return 0u;
+    uint32_t f = (uint32_t)(t_q16 & 0xFFFFu);
+    uint32_t idx = f >> 8;
+    uint32_t rem = f & 0xFFu;
+    uint32_t e0 = s_exp[idx];
+    uint32_t e1 = s_exp[idx + 1];
+    uint32_t mant_q24 = e0 - (uint32_t)(((uint64_t)(e0 - e1) * rem) >> 8);
+    return mant_q24 >> k;
+}
+
+__global__ void int_logsoftmax_regcache_kernel(
+    const int64_t* __restrict__ logits_i64,
+    int32_t* __restrict__ logprobs_q16,
+    int M, int V,
+    int in_rshift) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+
+    const int64_t* row_in = logits_i64 + (size_t)m * V;
+    int32_t* row_out = logprobs_q16 + (size_t)m * V;
+
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    constexpr int NUM_WARPS = 8;
+
+    __shared__ uint32_t s_exp[257];
+    __shared__ int64_t s_max[NUM_WARPS];
+    __shared__ uint64_t s_sum[NUM_WARPS];
+    __shared__ int64_t s_row_max;
+    __shared__ int64_t s_lse_q16;
+
+    s_exp[tid] = kLutExp2NegQ24[tid];
+    if (tid == 0) s_exp[256] = kLutExp2NegQ24[256];
+
+    // Single coalesced DRAM read into int32 registers (clamped to [-1e9, 1e9] fits int32!)
+    int32_t z_regs[16];
+    int count = 0;
+    int64_t lmax = INT64_MIN;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int v = tid + i * 256;
+        if (v < V) {
+            int64_t z = clamp_i64(row_in[v] >> in_rshift, -1000000000LL, 1000000000LL);
+            z_regs[i] = (int32_t)z;
+            count = i + 1;
+            if (z > lmax) lmax = z;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        int64_t o = __shfl_down_sync(0xFFFFFFFFu, lmax, off);
+        if (o > lmax) lmax = o;
+    }
+    if (lane == 0) s_max[wid] = lmax;
+    __syncthreads();
+    if (tid == 0) {
+        int64_t rmax = INT64_MIN;
+        for (int w = 0; w < NUM_WARPS; ++w) if (s_max[w] > rmax) rmax = s_max[w];
+        s_row_max = rmax;
+    }
+    __syncthreads();
+    int64_t row_max = s_row_max;
+
+    uint64_t lsum = 0ULL;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < count) {
+            lsum += (uint64_t)deterministic_exp_neg_q10_smem((int64_t)z_regs[i] - row_max, s_exp);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lsum += __shfl_down_sync(0xFFFFFFFFu, lsum, off);
+    }
+    if (lane == 0) s_sum[wid] = lsum;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t sum_exp = 0ULL;
+        for (int w = 0; w < NUM_WARPS; ++w) sum_exp += s_sum[w];
+        if (sum_exp < (1ULL << 24)) sum_exp = (1ULL << 24);
+        int b = 63 - clz64_u(sum_exp);
+        uint32_t frac16 = (uint32_t)((sum_exp << (63 - b)) >> 47) & 0xFFFFu;
+        uint32_t idx = frac16 >> 8;
+        uint32_t rem = frac16 & 0xFFu;
+        uint32_t l0 = kLutLog2OnePlusQ16[idx];
+        uint32_t l1 = kLutLog2OnePlusQ16[idx + 1];
+        uint64_t log2_frac_q16 = (uint64_t)l0 + (((uint64_t)(l1 - l0) * rem) >> 8);
+        uint64_t log2_sum_q16 = ((uint64_t)(b - 24) << 16) + log2_frac_q16;
+        s_lse_q16 = (int64_t)((log2_sum_q16 * 45426ULL + (1ULL << 15)) >> 16);
+    }
+    __syncthreads();
+    int64_t lse_q16 = s_lse_q16;
+
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int v = tid + i * 256;
+        if (v < V) {
+            int64_t lp = (((int64_t)z_regs[i] - row_max) << 6) - lse_q16;
+            row_out[v] = (int32_t)clamp_i64(lp, -2147483647LL, 0LL);
+        }
+    }
+}
+
+__global__ void int_logsoftmax_general_kernel(
+    const int64_t* __restrict__ logits_i64,
+    int32_t* __restrict__ logprobs_q16,
+    int M, int V,
+    int in_rshift) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+
+    const int64_t* row_in = logits_i64 + (size_t)m * V;
+    int32_t* row_out = logprobs_q16 + (size_t)m * V;
+
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    constexpr int NUM_WARPS = 8;
+
+    __shared__ uint32_t s_exp[257];
+    __shared__ int64_t s_max[NUM_WARPS];
+    __shared__ uint64_t s_sum[NUM_WARPS];
+    __shared__ int64_t s_row_max;
+    __shared__ int64_t s_lse_q16;
+
+    s_exp[tid] = kLutExp2NegQ24[tid];
+    if (tid == 0) s_exp[256] = kLutExp2NegQ24[256];
+
+    int64_t lmax = INT64_MIN;
+    for (int v = tid; v < V; v += 256) {
+        int64_t z = clamp_i64(row_in[v] >> in_rshift, -1000000000LL, 1000000000LL);
+        if (z > lmax) lmax = z;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        int64_t o = __shfl_down_sync(0xFFFFFFFFu, lmax, off);
+        if (o > lmax) lmax = o;
+    }
+    if (lane == 0) s_max[wid] = lmax;
+    __syncthreads();
+    if (tid == 0) {
+        int64_t rmax = INT64_MIN;
+        for (int w = 0; w < NUM_WARPS; ++w) if (s_max[w] > rmax) rmax = s_max[w];
+        s_row_max = rmax;
+    }
+    __syncthreads();
+    int64_t row_max = s_row_max;
+
+    uint64_t lsum = 0ULL;
+    for (int v = tid; v < V; v += 256) {
+        int64_t z = clamp_i64(row_in[v] >> in_rshift, -1000000000LL, 1000000000LL);
+        lsum += (uint64_t)deterministic_exp_neg_q10_smem(z - row_max, s_exp);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lsum += __shfl_down_sync(0xFFFFFFFFu, lsum, off);
+    }
+    if (lane == 0) s_sum[wid] = lsum;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t sum_exp = 0ULL;
+        for (int w = 0; w < NUM_WARPS; ++w) sum_exp += s_sum[w];
+        if (sum_exp < (1ULL << 24)) sum_exp = (1ULL << 24);
+        int b = 63 - clz64_u(sum_exp);
+        uint32_t frac16 = (uint32_t)((sum_exp << (63 - b)) >> 47) & 0xFFFFu;
+        uint32_t idx = frac16 >> 8;
+        uint32_t rem = frac16 & 0xFFu;
+        uint32_t l0 = kLutLog2OnePlusQ16[idx];
+        uint32_t l1 = kLutLog2OnePlusQ16[idx + 1];
+        uint64_t log2_frac_q16 = (uint64_t)l0 + (((uint64_t)(l1 - l0) * rem) >> 8);
+        uint64_t log2_sum_q16 = ((uint64_t)(b - 24) << 16) + log2_frac_q16;
+        s_lse_q16 = (int64_t)((log2_sum_q16 * 45426ULL + (1ULL << 15)) >> 16);
+    }
+    __syncthreads();
+    int64_t lse_q16 = s_lse_q16;
+
+    for (int v = tid; v < V; v += 256) {
+        int64_t z = clamp_i64(row_in[v] >> in_rshift, -1000000000LL, 1000000000LL);
+        int64_t lp = ((z - row_max) << 6) - lse_q16;
+        row_out[v] = (int32_t)clamp_i64(lp, -2147483647LL, 0LL);
+    }
+}
+
+} // anonymous namespace
+
+// ---------------------------------------------------------------------------
+// Host C-ABI Launchers
+// ---------------------------------------------------------------------------
+
+extern "C" int launch_pack_s4_dense(
+    const int8_t* src, uint8_t* dst, int R, int C,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int64_t num_bytes = (int64_t)R * (C >> 1);
+    pack_s4_dense_kernel<<<(int)((num_bytes + 255) / 256), 256, 0, stream>>>(src, dst, num_bytes);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_unpack_s4_dense(
+    const uint8_t* src, int8_t* dst, int R, int C,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int64_t num_bytes = (int64_t)R * (C >> 1);
+    unpack_s4_dense_kernel<<<(int)((num_bytes + 255) / 256), 256, 0, stream>>>(src, dst, num_bytes);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_slice_radix16_hot_planes(
+    const int32_t* X_i32,
+    const int32_t* hot_group_idx,
+    const uint8_t* is_hot_group,
+    uint8_t* X0_packed,
+    uint8_t* X1_hot_packed,
+    int M, int K, int K_hot,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int64_t base_bytes = (int64_t)M * (K >> 1);
+    slice_radix16_base_kernel<<<(int)((base_bytes + 255) / 256), 256, 0, stream>>>(
+        X_i32, is_hot_group, X0_packed, M, K);
+    if (K_hot > 0) {
+        int64_t hot_bytes = (int64_t)M * (K_hot >> 1);
+        slice_radix16_hot_kernel<<<(int)((hot_bytes + 255) / 256), 256, 0, stream>>>(
+            X_i32, hot_group_idx, X1_hot_packed, M, K, K_hot);
+    }
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_gather_s4_groups(
+    const uint8_t* W_packed,
+    const int32_t* hot_group_idx,
+    uint8_t* W_hot_packed,
+    int N, int K, int K_hot,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int64_t total_groups = (int64_t)N * (K_hot >> 3);
+    gather_s4_groups_kernel<<<(int)((total_groups + 255) / 256), 256, 0, stream>>>(
+        W_packed, hot_group_idx, W_hot_packed, N, K, K_hot);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_pack_s4_sparse_24(
+    const int8_t* W_i8,
+    uint8_t* W_comp,
+    uint32_t* E_meta,
+    uint8_t* W_dense_pruned,
+    int N, int K,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int64_t total_blocks = (int64_t)N * (K >> 6);
+    pack_s4_sparse_24_kernel<<<(int)((total_blocks + 255) / 256), 256, 0, stream>>>(
+        W_i8, W_comp, E_meta, W_dense_pruned, N, K);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_qes_generate_perturbation_s4(
+    uint64_t seed,
+    uint64_t step,
+    int max_mag,
+    const uint32_t* E_meta_optional,
+    uint8_t* E_dense_packed,
+    uint8_t* E_comp_optional,
+    int N, int K,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int64_t total_blocks = (int64_t)N * (K >> 6);
+    qes_generate_perturbation_s4_kernel<<<(int)((total_blocks + 255) / 256), 256, 0, stream>>>(
+        seed, step, max_mag, E_meta_optional, E_dense_packed, E_comp_optional, N, K);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_int_rmsnorm(
+    const int64_t* x_i64,
+    const int32_t* gamma_q12,
+    int32_t* out_i32,
+    int M, int D,
+    uint64_t eps_int,
+    int out_rshift,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    if (D <= 4096) {
+        int_rmsnorm_regcache_kernel<<<M, 256, 0, stream>>>(
+            x_i64, gamma_q12, out_i32, M, D, eps_int, out_rshift);
+    } else {
+        int_rmsnorm_general_kernel<<<M, 256, 0, stream>>>(
+            x_i64, gamma_q12, out_i32, M, D, eps_int, out_rshift);
+    }
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_int_silu(
+    const int32_t* x_q10, int32_t* out_q10, int64_t numel,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int64_t num_vec4 = (numel + 3) >> 2;
+    int_silu_vec4_kernel<<<(int)((num_vec4 + 255) / 256), 256, 0, stream>>>(x_q10, out_q10, numel);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_int_swiglu(
+    const int64_t* gate_i64,
+    const int64_t* up_i64,
+    int32_t* out_i32,
+    int64_t numel,
+    int in_rshift,
+    int out_rshift,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int64_t num_vec2 = (numel + 1) >> 1;
+    int_swiglu_smem_kernel<<<(int)((num_vec2 + 255) / 256), 256, 0, stream>>>(
+        gate_i64, up_i64, out_i32, numel, in_rshift, out_rshift);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_int_logsoftmax(
+    const int64_t* logits_i64,
+    int32_t* logprobs_q16,
+    int M, int V,
+    int in_rshift,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    if (V <= 4096) {
+        int_logsoftmax_regcache_kernel<<<M, 256, 0, stream>>>(
+            logits_i64, logprobs_q16, M, V, in_rshift);
+    } else {
+        int_logsoftmax_general_kernel<<<M, 256, 0, stream>>>(
+            logits_i64, logprobs_q16, M, V, in_rshift);
+    }
+    return (int)cudaGetLastError();
+}

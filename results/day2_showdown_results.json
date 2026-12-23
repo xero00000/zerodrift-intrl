@@ -1,0 +1,65 @@
+{
+  "depth_drift_stress_test": [
+    {
+      "n_layers": 2,
+      "T": 64,
+      "fp16_kl": 9.429141414329933e-07,
+      "fp16_max_dlp": 0.005906105041503906,
+      "fp16_top1_flips": 0,
+      "zerodrift_kl": 0.0,
+      "zerodrift_max_q16_diff": 0
+    },
+    {
+      "n_layers": 6,
+      "T": 64,
+      "fp16_kl": 4.075514880241826e-06,
+      "fp16_max_dlp": 0.01190948486328125,
+      "fp16_top1_flips": 0,
+      "zerodrift_kl": 0.0,
+      "zerodrift_max_q16_diff": 0
+    },
+    {
+      "n_layers": 12,
+      "T": 64,
+      "fp16_kl": 8.74939087225357e-06,
+      "fp16_max_dlp": 0.017698287963867188,
+      "fp16_top1_flips": 0,
+      "zerodrift_kl": 0.0,
+      "zerodrift_max_q16_diff": 0
+    }
+  ],
+  "init_fp16_pass1": 0.1953125,
+  "init_zerodrift_pass1": 0.22265625,
+  "ste_zerodrift_logit_cosine": 0.9936814308166504,
+  "arm_a_fp16_grpo": {
+    "arm": "FP16_GRPO",
+    "wall_s": 19.134874600014882,
+    "tok_per_s": 6421.782351262675,
+    "mean_step0_kl": 8.617586114922915e-07,
+    "max_lp_drift": 0.03665876388549805,
+    "init_rew": 0.189453125,
+    "final_rew": 0.30171874165534973,
+    "heldout_pass1": 0.2734375
+  },
+  "arm_b_zerodrift_intrl": {
+    "arm": "ZeroDrift_IntRL",
+    "wall_s": 21.08746222400805,
+    "tok_per_s": 5827.159223555183,
+    "max_step0_kl": 0.0,
+    "max_q16_diff": 0,
+    "init_rew": 0.21757811307907104,
+    "final_rew": 0.3018750011920929,
+    "heldout_pass1": 0.2890625,
+    "heldout_pass1_sm75": 0.2890625
+  },
+  "arm_c_bitplane_qes": {
+    "arm": "BitPlane_QES",
+    "wall_s": 28.588636432017665,
+    "tok_per_s": 87038.77870905453,
+    "init_rew": 0.2941080729166667,
+    "final_rew": 0.27655164930555554,
+    "heldout_pass1": 0.23828125,
+    "heldout_pass1_sm75": 0.23828125,
+    "backprop_passes": 0
+  }
+}
