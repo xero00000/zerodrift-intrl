@@ -278,8 +278,9 @@ __global__ void qes_generate_perturbation_s4_kernel(
 //    100% bit-exact identical to multi-pass general D path!
 // ---------------------------------------------------------------------------
 
+template <typename InT>
 __global__ void int_rmsnorm_regcache_kernel(
-    const int64_t* __restrict__ x_i64,
+    const InT* __restrict__ x_in,
     const int32_t* __restrict__ gamma_q12,
     int32_t* __restrict__ out_i32,
     int M, int D,
@@ -288,7 +289,7 @@ __global__ void int_rmsnorm_regcache_kernel(
     int m = blockIdx.x;
     if (m >= M) return;
 
-    const int64_t* row_in = x_i64 + (size_t)m * D;
+    const InT* row_in = x_in + (size_t)m * D;
     int32_t* row_out = out_i32 + (size_t)m * D;
 
     int tid = threadIdx.x;
@@ -310,7 +311,7 @@ __global__ void int_rmsnorm_regcache_kernel(
     for (int i = 0; i < 16; ++i) {
         int d = tid + i * 256;
         if (d < D) {
-            int64_t v = row_in[d];
+            int64_t v = (int64_t)row_in[d];
             regs[i] = v;
             count = i + 1;
             uint64_t av = (v < 0) ? (uint64_t)(-(v + 1)) + 1ULL : (uint64_t)v;
@@ -392,8 +393,9 @@ __global__ void int_rmsnorm_regcache_kernel(
     }
 }
 
+template <typename InT>
 __global__ void int_rmsnorm_general_kernel(
-    const int64_t* __restrict__ x_i64,
+    const InT* __restrict__ x_in,
     const int32_t* __restrict__ gamma_q12,
     int32_t* __restrict__ out_i32,
     int M, int D,
@@ -402,7 +404,7 @@ __global__ void int_rmsnorm_general_kernel(
     int m = blockIdx.x;
     if (m >= M) return;
 
-    const int64_t* row_in = x_i64 + (size_t)m * D;
+    const InT* row_in = x_in + (size_t)m * D;
     int32_t* row_out = out_i32 + (size_t)m * D;
 
     int tid = threadIdx.x;
@@ -418,7 +420,7 @@ __global__ void int_rmsnorm_general_kernel(
 
     uint64_t local_max = 0ULL;
     for (int d = tid; d < D; d += 256) {
-        int64_t v = row_in[d];
+        int64_t v = (int64_t)row_in[d];
         uint64_t av = (v < 0) ? (uint64_t)(-(v + 1)) + 1ULL : (uint64_t)v;
         if (av > local_max) local_max = av;
     }
@@ -440,7 +442,7 @@ __global__ void int_rmsnorm_general_kernel(
 
     uint64_t local_sum_sq = 0ULL;
     for (int d = tid; d < D; d += 256) {
-        int64_t vs = row_in[d] >> x_shift;
+        int64_t vs = (int64_t)row_in[d] >> x_shift;
         uint64_t av = (vs < 0) ? (uint64_t)(-vs) : (uint64_t)vs;
         local_sum_sq += av * av;
     }
@@ -477,12 +479,166 @@ __global__ void int_rmsnorm_general_kernel(
     int64_t round_bias = (out_rshift > 0) ? (1LL << (out_rshift - 1)) : 0LL;
 
     for (int d = tid; d < D; d += 256) {
-        int64_t xs = row_in[d] >> x_shift;
+        int64_t xs = (int64_t)row_in[d] >> x_shift;
         int64_t x_pre = xs >> pre_shift;
         int64_t norm_q12 = (x_pre * inv_rms_q28) >> post_shift_m12;
         int64_t prod_q24 = norm_q12 * (int64_t)gamma_q12[d];
         int64_t y = (out_rshift > 0) ? ((prod_q24 + round_bias) >> out_rshift) : prod_q24;
         row_out[d] = (int32_t)clamp_i64(y, -2147483647LL, 2147483647LL);
+    }
+}
+
+// Fused Deterministic RMSNorm + Radix-16 Hot-Plane Slicer (D <= 4096, D % 8 == 0):
+// Zero intermediate [M, D] int32 DRAM write/read! Bit-for-bit identical to
+// slice_radix16_hot_planes(int_rmsnorm(x, gamma, eps_int, out_rshift), hot_idx, is_hot).
+template <typename InT>
+__global__ void int_rmsnorm_slice_radix16_kernel(
+    const InT* __restrict__ x_in,
+    const int32_t* __restrict__ gamma_q12,
+    const int32_t* __restrict__ hot_group_idx,
+    const uint8_t* __restrict__ is_hot_group,
+    uint8_t* __restrict__ X0_packed,
+    uint8_t* __restrict__ X1_hot_packed,
+    int M, int D, int K_hot,
+    uint64_t eps_int,
+    int out_rshift) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+
+    const InT* row_in = x_in + (size_t)m * D;
+    int D_bytes = D >> 1;
+    int Kh_bytes = K_hot >> 1;
+    uint8_t* row_x0 = X0_packed + (size_t)m * D_bytes;
+    uint8_t* row_x1 = X1_hot_packed + (size_t)m * Kh_bytes;
+
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    constexpr int NUM_WARPS = 8;
+
+    __shared__ uint64_t s_red[NUM_WARPS];
+    __shared__ int s_x_shift;
+    __shared__ int s_pre_shift;
+    __shared__ int s_post_shift_m12;
+    __shared__ uint64_t s_inv_rms_q28;
+    __shared__ uint8_t s_x1_bytes[2048]; // supports D <= 4096
+
+    int64_t r0[8], r1[8];
+    int p_count = 0;
+    uint64_t local_max = 0ULL;
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        int b_idx = tid + p * 256;
+        int d0 = b_idx << 1;
+        if (d0 + 1 < D) {
+            int64_t v0 = (int64_t)row_in[d0];
+            int64_t v1 = (int64_t)row_in[d0 + 1];
+            r0[p] = v0;
+            r1[p] = v1;
+            p_count = p + 1;
+            uint64_t a0 = (v0 < 0) ? (uint64_t)(-(v0 + 1)) + 1ULL : (uint64_t)v0;
+            uint64_t a1 = (v1 < 0) ? (uint64_t)(-(v1 + 1)) + 1ULL : (uint64_t)v1;
+            if (a0 > local_max) local_max = a0;
+            if (a1 > local_max) local_max = a1;
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        uint64_t o = __shfl_down_sync(0xFFFFFFFFu, local_max, off);
+        if (o > local_max) local_max = o;
+    }
+    if (lane == 0) s_red[wid] = local_max;
+    __syncthreads();
+    if (tid == 0) {
+        uint64_t rmax = 0ULL;
+        for (int w = 0; w < NUM_WARPS; ++w) if (s_red[w] > rmax) rmax = s_red[w];
+        int msb = (rmax == 0ULL) ? 0 : (63 - clz64_u(rmax));
+        s_x_shift = (msb > 20) ? (msb - 20) : 0;
+    }
+    __syncthreads();
+    int x_shift = s_x_shift;
+
+    uint64_t local_sum_sq = 0ULL;
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        if (p < p_count) {
+            int64_t vs0 = r0[p] >> x_shift;
+            int64_t vs1 = r1[p] >> x_shift;
+            uint64_t a0 = (vs0 < 0) ? (uint64_t)(-vs0) : (uint64_t)vs0;
+            uint64_t a1 = (vs1 < 0) ? (uint64_t)(-vs1) : (uint64_t)vs1;
+            local_sum_sq += a0 * a0 + a1 * a1;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_sum_sq += __shfl_down_sync(0xFFFFFFFFu, local_sum_sq, off);
+    }
+    if (lane == 0) s_red[wid] = local_sum_sq;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t sum_sq = 0ULL;
+        for (int w = 0; w < NUM_WARPS; ++w) sum_sq += s_red[w];
+        uint64_t mean_sq = sum_sq / (uint64_t)D + (eps_int > 0ULL ? eps_int : 1ULL);
+        int msb = 63 - clz64_u(mean_sq);
+        int diff = msb - 28;
+        int k = (diff >= 0) ? (diff >> 1) : -((-diff + 1) >> 1);
+        uint64_t norm_msq = (k >= 0) ? (mean_sq >> (2 * k)) : (mean_sq << (-2 * k));
+        if (norm_msq == 0ULL) norm_msq = 1ULL;
+        uint64_t rms_norm = exact_isqrt64(norm_msq);
+        if (rms_norm == 0ULL) rms_norm = 1ULL;
+        uint64_t inv_rms_q28 = (1ULL << 28) / rms_norm;
+        int pre_shift = (k > 8) ? (k - 8) : 0;
+        int post_shift_m12 = (28 + k - pre_shift) - 12;
+        s_pre_shift = pre_shift;
+        s_post_shift_m12 = post_shift_m12;
+        s_inv_rms_q28 = inv_rms_q28;
+    }
+    __syncthreads();
+
+    int pre_shift = s_pre_shift;
+    int post_shift_m12 = s_post_shift_m12;
+    int64_t inv_rms_q28 = (int64_t)s_inv_rms_q28;
+    int64_t round_bias = (out_rshift > 0) ? (1LL << (out_rshift - 1)) : 0LL;
+
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        int b_idx = tid + p * 256;
+        int d0 = b_idx << 1;
+        if (d0 + 1 < D) {
+            int64_t xs0 = r0[p] >> x_shift;
+            int64_t xs1 = r1[p] >> x_shift;
+            int64_t n0 = ((xs0 >> pre_shift) * inv_rms_q28) >> post_shift_m12;
+            int64_t n1 = ((xs1 >> pre_shift) * inv_rms_q28) >> post_shift_m12;
+            int64_t p0 = n0 * (int64_t)gamma_q12[d0];
+            int64_t p1 = n1 * (int64_t)gamma_q12[d0 + 1];
+            int32_t a = (int32_t)clamp_i64((out_rshift > 0) ? ((p0 + round_bias) >> out_rshift) : p0, -2147483647LL, 2147483647LL);
+            int32_t b = (int32_t)clamp_i64((out_rshift > 0) ? ((p1 + round_bias) >> out_rshift) : p1, -2147483647LL, 2147483647LL);
+            bool hot = (is_hot_group[d0 >> 3] != 0);
+            int x0_a, x0_b;
+            if (hot) {
+                int a_c = clamp_i32(a, -128, 119);
+                int b_c = clamp_i32(b, -128, 119);
+                int x1_a = clamp_i32((a_c + 8) >> 4, -8, 7);
+                int x1_b = clamp_i32((b_c + 8) >> 4, -8, 7);
+                x0_a = a_c - (x1_a << 4);
+                x0_b = b_c - (x1_b << 4);
+                s_x1_bytes[b_idx] = (uint8_t)((x1_a & 0x0F) | ((x1_b & 0x0F) << 4));
+            } else {
+                x0_a = clamp_i32(a, -8, 7);
+                x0_b = clamp_i32(b, -8, 7);
+            }
+            row_x0[b_idx] = (uint8_t)((x0_a & 0x0F) | ((x0_b & 0x0F) << 4));
+        }
+    }
+    if (Kh_bytes > 0) {
+        __syncthreads();
+        for (int hb = tid; hb < Kh_bytes; hb += 256) {
+            int orig_g = hot_group_idx[hb >> 2];
+            int orig_b = (orig_g << 2) + (hb & 3);
+            row_x1[hb] = s_x1_bytes[orig_b];
+        }
     }
 }
 
@@ -571,6 +727,48 @@ __global__ void int_swiglu_smem_kernel(
         int64_t p0 = (int64_t)deterministic_silu_q10_smem(g0, s_sig) * (int64_t)u0;
         int64_t y0 = (out_rshift > 0) ? ((p0 + round_bias) >> out_rshift) : p0;
         out_i32[base] = (int32_t)clamp_i64(y0, -2147483647LL, 2147483647LL);
+    }
+}
+
+__global__ void int_swiglu_i32_smem_kernel(
+    const int32_t* __restrict__ gate_i32,
+    const int32_t* __restrict__ up_i32,
+    int32_t* __restrict__ out_i32,
+    int64_t numel,
+    int in_rshift,
+    int out_rshift) {
+    __shared__ uint16_t s_sig[257];
+    if (threadIdx.x < 256) s_sig[threadIdx.x] = kLutSigmoidQ15[threadIdx.x];
+    if (threadIdx.x == 0) s_sig[256] = kLutSigmoidQ15[256];
+    __syncthreads();
+
+    int64_t vec_idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t base = vec_idx << 2;
+    int64_t round_bias = (out_rshift > 0) ? (1LL << (out_rshift - 1)) : 0LL;
+
+    if (base + 3 < numel) {
+        int4 gv = *reinterpret_cast<const int4*>(gate_i32 + base);
+        int4 uv = *reinterpret_cast<const int4*>(up_i32 + base);
+        int32_t gs[4] = {gv.x, gv.y, gv.z, gv.w};
+        int32_t us[4] = {uv.x, uv.y, uv.z, uv.w};
+        int32_t os[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int32_t g = clamp_i32(gs[k] >> in_rshift, -1048576, 1048576);
+            int32_t u = clamp_i32(us[k] >> in_rshift, -1048576, 1048576);
+            int64_t p = (int64_t)deterministic_silu_q10_smem(g, s_sig) * (int64_t)u;
+            int64_t y = (out_rshift > 0) ? ((p + round_bias) >> out_rshift) : p;
+            os[k] = (int32_t)clamp_i64(y, -2147483647LL, 2147483647LL);
+        }
+        *reinterpret_cast<int4*>(out_i32 + base) = make_int4(os[0], os[1], os[2], os[3]);
+    } else {
+        for (int64_t i = base; i < numel && i < base + 4; ++i) {
+            int32_t g = clamp_i32(gate_i32[i] >> in_rshift, -1048576, 1048576);
+            int32_t u = clamp_i32(up_i32[i] >> in_rshift, -1048576, 1048576);
+            int64_t p = (int64_t)deterministic_silu_q10_smem(g, s_sig) * (int64_t)u;
+            int64_t y = (out_rshift > 0) ? ((p + round_bias) >> out_rshift) : p;
+            out_i32[i] = (int32_t)clamp_i64(y, -2147483647LL, 2147483647LL);
+        }
     }
 }
 
@@ -884,6 +1082,120 @@ __global__ void int_causal_attention_q10_q12_kernel(
     }
 }
 
+// Direct [B, T, H, 64] Zero-Copy Deterministic Causal Attention (ZERO transposes!):
+// Supports both int32 (2x less DRAM!) and int64; accumulates exact int64 dots & sums!
+template <typename T>
+__global__ void int_causal_attention_bthd_kernel(
+    const T* __restrict__ Q_q10,
+    const T* __restrict__ K_q10,
+    const T* __restrict__ V_q12,
+    T* __restrict__ out_q12,
+    int T_q, int T_kv, int H, int q_offset) {
+    constexpr int kMaxT = 1024;
+    int bh = blockIdx.x / T_q;
+    int tq = blockIdx.x % T_q;
+    int b  = bh / H;
+    int h  = bh % H;
+    int max_k = q_offset + tq;
+    if (max_k >= T_kv) max_k = T_kv - 1;
+
+    size_t kv_stride = (size_t)H * 64;
+    const T* q_row = Q_q10 + (((size_t)b * T_q + tq) * H + h) * 64;
+    const T* K_bh  = K_q10 + ((size_t)b * T_kv * H + h) * 64;
+    const T* V_bh  = V_q12 + ((size_t)b * T_kv * H + h) * 64;
+    T* out_row     = out_q12 + (((size_t)b * T_q + tq) * H + h) * 64;
+
+    int tid = threadIdx.x; // 0..127 (4 warps)
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ uint32_t s_exp[257];
+    __shared__ int64_t  s_q[64];
+    __shared__ int32_t  s_scores[kMaxT];
+    __shared__ uint16_t s_p15[kMaxT];
+    __shared__ int64_t  s_wmax[4];
+    __shared__ uint64_t s_wsum[4];
+    __shared__ int64_t  s_row_max;
+    __shared__ uint64_t s_sum_exp;
+    __shared__ int64_t  s_acc[64];
+
+    s_exp[tid] = kLutExp2NegQ24[tid];
+    s_exp[tid + 128] = kLutExp2NegQ24[tid + 128];
+    if (tid == 0) s_exp[256] = kLutExp2NegQ24[256];
+    if (tid < 64) s_q[tid] = (int64_t)q_row[tid];
+    __syncthreads();
+
+    int64_t q0 = s_q[lane];
+    int64_t q1 = s_q[lane + 32];
+    int64_t w_max = INT64_MIN;
+
+    for (int s = wid; s <= max_k; s += 4) {
+        const T* k_row = K_bh + (size_t)s * kv_stride;
+        int64_t dot = q0 * (int64_t)k_row[lane] + q1 * (int64_t)k_row[lane + 32];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+        }
+        if (lane == 0) {
+            int64_t sc = clamp_i64((dot + 4096LL) >> 13, -1000000000LL, 1000000000LL);
+            s_scores[s] = (int32_t)sc;
+            if (sc > w_max) w_max = sc;
+        }
+    }
+    if (lane == 0) s_wmax[wid] = w_max;
+    __syncthreads();
+
+    if (tid == 0) {
+        int64_t rmax = INT64_MIN;
+        for (int w = 0; w < 4; ++w) {
+            if (s_wmax[w] > rmax) rmax = s_wmax[w];
+        }
+        s_row_max = rmax;
+    }
+    __syncthreads();
+    int64_t row_max = s_row_max;
+
+    uint64_t lsum = 0ULL;
+    for (int s = tid; s <= max_k; s += 128) {
+        uint32_t e24 = deterministic_exp_neg_q10_smem((int64_t)s_scores[s] - row_max, s_exp);
+        s_scores[s] = (int32_t)e24;
+        lsum += (uint64_t)e24;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lsum += __shfl_down_sync(0xFFFFFFFFu, lsum, off);
+    }
+    if (lane == 0) s_wsum[wid] = lsum;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t tot = 0ULL;
+        for (int w = 0; w < 4; ++w) tot += s_wsum[w];
+        if (tot < (1ULL << 24)) tot = (1ULL << 24);
+        s_sum_exp = tot;
+    }
+    __syncthreads();
+    uint64_t sum_exp = s_sum_exp;
+
+    for (int s = tid; s <= max_k; s += 128) {
+        uint64_t e24 = (uint64_t)(uint32_t)s_scores[s];
+        s_p15[s] = (uint16_t)((e24 << 15) / sum_exp);
+    }
+    __syncthreads();
+
+    int d = tid & 63;
+    int half = tid >> 6;
+    int64_t acc = 0;
+    for (int s = half; s <= max_k; s += 2) {
+        acc += (int64_t)s_p15[s] * (int64_t)V_bh[(size_t)s * kv_stride + d];
+    }
+    if (half == 1) s_acc[d] = acc;
+    __syncthreads();
+    if (half == 0) {
+        out_row[d] = (T)((acc + s_acc[d]) >> 15);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 9. BitPlane-QES v2: Pure-Integer Low-Rank Sub-LSB Perturbation Kernels
 //    Exact int64 Y_out = (Y_base << shift_base) + sign * (X0 @ B) @ A^T
@@ -1068,12 +1380,70 @@ extern "C" int launch_int_rmsnorm(
     cudaError_t err = cudaSetDevice(device_id);
     if (err != cudaSuccess) return (int)err;
     if (D <= 4096) {
-        int_rmsnorm_regcache_kernel<<<M, 256, 0, stream>>>(
+        int_rmsnorm_regcache_kernel<int64_t><<<M, 256, 0, stream>>>(
             x_i64, gamma_q12, out_i32, M, D, eps_int, out_rshift);
     } else {
-        int_rmsnorm_general_kernel<<<M, 256, 0, stream>>>(
+        int_rmsnorm_general_kernel<int64_t><<<M, 256, 0, stream>>>(
             x_i64, gamma_q12, out_i32, M, D, eps_int, out_rshift);
     }
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_int_rmsnorm_i32(
+    const int32_t* x_i32,
+    const int32_t* gamma_q12,
+    int32_t* out_i32,
+    int M, int D,
+    uint64_t eps_int,
+    int out_rshift,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    if (D <= 4096) {
+        int_rmsnorm_regcache_kernel<int32_t><<<M, 256, 0, stream>>>(
+            x_i32, gamma_q12, out_i32, M, D, eps_int, out_rshift);
+    } else {
+        int_rmsnorm_general_kernel<int32_t><<<M, 256, 0, stream>>>(
+            x_i32, gamma_q12, out_i32, M, D, eps_int, out_rshift);
+    }
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_int_rmsnorm_slice_radix16_i64(
+    const int64_t* x_i64,
+    const int32_t* gamma_q12,
+    const int32_t* hot_group_idx,
+    const uint8_t* is_hot_group,
+    uint8_t* X0_packed,
+    uint8_t* X1_hot_packed,
+    int M, int D, int K_hot,
+    uint64_t eps_int,
+    int out_rshift,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int_rmsnorm_slice_radix16_kernel<int64_t><<<M, 256, 0, stream>>>(
+        x_i64, gamma_q12, hot_group_idx, is_hot_group, X0_packed, X1_hot_packed,
+        M, D, K_hot, eps_int, out_rshift);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_int_rmsnorm_slice_radix16_i32(
+    const int32_t* x_i32,
+    const int32_t* gamma_q12,
+    const int32_t* hot_group_idx,
+    const uint8_t* is_hot_group,
+    uint8_t* X0_packed,
+    uint8_t* X1_hot_packed,
+    int M, int D, int K_hot,
+    uint64_t eps_int,
+    int out_rshift,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int_rmsnorm_slice_radix16_kernel<int32_t><<<M, 256, 0, stream>>>(
+        x_i32, gamma_q12, hot_group_idx, is_hot_group, X0_packed, X1_hot_packed,
+        M, D, K_hot, eps_int, out_rshift);
     return (int)cudaGetLastError();
 }
 
@@ -1100,6 +1470,22 @@ extern "C" int launch_int_swiglu(
     int64_t num_vec2 = (numel + 1) >> 1;
     int_swiglu_smem_kernel<<<(int)((num_vec2 + 255) / 256), 256, 0, stream>>>(
         gate_i64, up_i64, out_i32, numel, in_rshift, out_rshift);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_int_swiglu_i32(
+    const int32_t* gate_i32,
+    const int32_t* up_i32,
+    int32_t* out_i32,
+    int64_t numel,
+    int in_rshift,
+    int out_rshift,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int64_t num_vec4 = (numel + 3) >> 2;
+    int_swiglu_i32_smem_kernel<<<(int)((num_vec4 + 255) / 256), 256, 0, stream>>>(
+        gate_i32, up_i32, out_i32, numel, in_rshift, out_rshift);
     return (int)cudaGetLastError();
 }
 
@@ -1134,6 +1520,38 @@ extern "C" int launch_int_causal_attention(
     int num_blocks = B * H * T_q;
     int_causal_attention_q10_q12_kernel<<<num_blocks, 128, 0, stream>>>(
         Q_q10, K_q10, V_q12, out_q12, T_q, T_kv, q_offset);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_int_causal_attention_bthd_i32(
+    const int32_t* Q_q10,
+    const int32_t* K_q10,
+    const int32_t* V_q12,
+    int32_t* out_q12,
+    int B, int T_q, int T_kv, int H,
+    int q_offset,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int num_blocks = B * H * T_q;
+    int_causal_attention_bthd_kernel<int32_t><<<num_blocks, 128, 0, stream>>>(
+        Q_q10, K_q10, V_q12, out_q12, T_q, T_kv, H, q_offset);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_int_causal_attention_bthd_i64(
+    const int64_t* Q_q10,
+    const int64_t* K_q10,
+    const int64_t* V_q12,
+    int64_t* out_q12,
+    int B, int T_q, int T_kv, int H,
+    int q_offset,
+    int device_id, cudaStream_t stream) {
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    int num_blocks = B * H * T_q;
+    int_causal_attention_bthd_kernel<int64_t><<<num_blocks, 128, 0, stream>>>(
+        Q_q10, K_q10, V_q12, out_q12, T_q, T_kv, H, q_offset);
     return (int)cudaGetLastError();
 }
 

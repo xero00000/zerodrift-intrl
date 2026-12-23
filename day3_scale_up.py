@@ -457,21 +457,30 @@ class ZeroDriftCausalLMv2:
         mode: str,
         split_k: int,
         qes_lr_cfg: Optional[Tuple[int, int, int, int, int, int]] = None,
+        *,
+        out_int32: bool = False,
+        residual: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if qes_lr_cfg is None:
+            return s4_linear_i64(
+                x0, w_obj, X1_hot_packed=x1_hot, mode=mode, split_k=split_k,
+                out_int32=out_int32, mul_q16=mul_q16, out_rshift=16, residual=residual,
+            )
         y_raw = s4_linear_i64(x0, w_obj, X1_hot_packed=x1_hot, mode=mode, split_k=split_k)
-        if qes_lr_cfg is not None:
-            seed, step, sign, layer_tag, rank, shift_base = qes_lr_cfg
-            dev_idx = self.device.index
-            B_i8 = s4_mma_ext.qes_generate_lowrank_rademacher(
-                w_obj.K, rank, int((seed ^ (layer_tag * 31337)) & 0xFFFFFFFFFFFFFFFF), int(step), dev_idx
-            )
-            A_i8 = s4_mma_ext.qes_generate_lowrank_rademacher(
-                w_obj.N, rank, int((seed ^ (layer_tag * 99991)) & 0xFFFFFFFFFFFFFFFF), int(step), dev_idx
-            )
-            y_pert = s4_mma_ext.qes_lowrank_apply_i64(x0, B_i8, A_i8, y_raw, shift_base, sign)
-            tot_shift = 16 + shift_base
-            return (y_pert * mul_q16 + (1 << (tot_shift - 1))) >> tot_shift
-        return (y_raw * mul_q16 + (1 << 15)) >> 16
+        seed, step, sign, layer_tag, rank, shift_base = qes_lr_cfg
+        dev_idx = self.device.index
+        B_i8 = s4_mma_ext.qes_generate_lowrank_rademacher(
+            w_obj.K, rank, int((seed ^ (layer_tag * 31337)) & 0xFFFFFFFFFFFFFFFF), int(step), dev_idx
+        )
+        A_i8 = s4_mma_ext.qes_generate_lowrank_rademacher(
+            w_obj.N, rank, int((seed ^ (layer_tag * 99991)) & 0xFFFFFFFFFFFFFFFF), int(step), dev_idx
+        )
+        y_pert = s4_mma_ext.qes_lowrank_apply_i64(x0, B_i8, A_i8, y_raw, shift_base, sign)
+        tot_shift = 16 + shift_base
+        out = (y_pert * mul_q16 + (1 << (tot_shift - 1))) >> tot_shift
+        if residual is not None:
+            out = out + residual
+        return out.to(torch.int32) if out_int32 else out
 
     @torch.no_grad()
     def forward_logprobs(
@@ -485,20 +494,21 @@ class ZeroDriftCausalLMv2:
         qes_v2_cfg: Optional[Tuple[int, int, int, int, int, int]] = None,
     ):
         """
-        100% Bit-Exact Deterministic Integer Forward Pass!
+        100% Bit-Exact Deterministic Integer Forward Pass (Fused Q16/Residual + Direct BTHD Attention)!
         qes_v2_cfg = (seed, step, sign, rank, shift_base, active_start_layer)
         """
         ids = input_ids.to(device=self.device, dtype=torch.long).contiguous()
         B, T = ids.shape
         pos = torch.arange(pos_offset, pos_offset + T, device=self.device, dtype=torch.long).unsqueeze(0)
-        h = self.tok_emb_i64[ids] + self.pos_emb_i64[pos]
+        h_2d = (self.tok_emb_i64[ids] + self.pos_emb_i64[pos]).reshape(B * T, self.d_model).contiguous()
 
         new_kv = [] if kv_cache is not None else None
 
         for li, blk in enumerate(self.layers):
-            h_2d = h.reshape(B * T, self.d_model).contiguous()
-            xn = s4_mma_ext.int_rmsnorm(h_2d, blk["gamma1"], eps_int=1, out_rshift=self.ACT_RSHIFT)
-            x0, x1_h = s4_mma_ext.slice_radix16_hot_planes(xn, blk["hi_attn_in"], blk["ih_attn_in"])
+            x0, x1_h = s4_mma_ext.int_rmsnorm_slice_radix16(
+                h_2d, blk["gamma1"], blk["hi_attn_in"], blk["ih_attn_in"],
+                eps_int=1, out_rshift=self.ACT_RSHIFT,
+            )
 
             use_qes = (qes_v2_cfg is not None) and (li >= qes_v2_cfg[5])
             def _mk_tag(prime: int):
@@ -507,39 +517,43 @@ class ZeroDriftCausalLMv2:
                 seed, step, sign, rank, shift_base, _ = qes_v2_cfg
                 return (seed, step, sign, (li + 1) * prime, rank, shift_base)
 
-            q = self._linear_scaled(x0, blk["wq"], blk["wq_mul"], x1_h, mode, split_k, _mk_tag(1009)).view(B, T, self.n_heads, self.head_dim).transpose(1, 2).contiguous()
-            k = self._linear_scaled(x0, blk["wk"], blk["wk_mul"], x1_h, mode, split_k, _mk_tag(2017)).view(B, T, self.n_heads, self.head_dim).transpose(1, 2).contiguous()
-            v = self._linear_scaled(x0, blk["wv"], blk["wv_mul"], x1_h, mode, split_k, _mk_tag(3023)).view(B, T, self.n_heads, self.head_dim).transpose(1, 2).contiguous()
+            q = self._linear_scaled(x0, blk["wq"], blk["wq_mul"], x1_h, mode, split_k, _mk_tag(1009), out_int32=True).view(B, T, self.n_heads, self.head_dim)
+            k = self._linear_scaled(x0, blk["wk"], blk["wk_mul"], x1_h, mode, split_k, _mk_tag(2017), out_int32=True).view(B, T, self.n_heads, self.head_dim)
+            v = self._linear_scaled(x0, blk["wv"], blk["wv_mul"], x1_h, mode, split_k, _mk_tag(3023), out_int32=True).view(B, T, self.n_heads, self.head_dim)
 
             if kv_cache is not None and len(kv_cache) == self.n_layers:
                 k_prev, v_prev = kv_cache[li]
-                k = torch.cat([k_prev, k], dim=2).contiguous()
-                v = torch.cat([v_prev, v], dim=2).contiguous()
+                k = torch.cat([k_prev, k], dim=1).contiguous()
+                v = torch.cat([v_prev, v], dim=1).contiguous()
             if new_kv is not None:
                 new_kv.append((k, v))
 
-            # Fused Zero-SFU Deterministic Integer Causal Attention (O(1) DRAM, KV-cache exact!)
-            ctx_q12 = s4_mma_ext.int_causal_attention(q, k, v, q_offset=pos_offset)
-            ctx_2d = ctx_q12.transpose(1, 2).contiguous().view(B * T, self.d_model)
-            ctx_n = s4_mma_ext.int_rmsnorm(ctx_2d, blk["gamma_attn_out"], eps_int=1, out_rshift=self.ACT_RSHIFT)
-            a0, a1_h = s4_mma_ext.slice_radix16_hot_planes(ctx_n, blk["hi_attn_out"], blk["ih_attn_out"])
-            o_q12 = self._linear_scaled(a0, blk["wo"], blk["wo_mul"], a1_h, mode, split_k, _mk_tag(4027)).view(B, T, self.d_model)
-            h = h + o_q12
+            # Direct [B, T, H, 64] Zero-Transpose Deterministic Integer Causal Attention (2x less DRAM!)
+            ctx_q12 = s4_mma_ext.int_causal_attention_bthd(q, k, v, q_offset=pos_offset)
+            a0, a1_h = s4_mma_ext.int_rmsnorm_slice_radix16(
+                ctx_q12.view(B * T, self.d_model), blk["gamma_attn_out"],
+                blk["hi_attn_out"], blk["ih_attn_out"],
+                eps_int=1, out_rshift=self.ACT_RSHIFT,
+            )
+            h_2d = self._linear_scaled(a0, blk["wo"], blk["wo_mul"], a1_h, mode, split_k, _mk_tag(4027), residual=h_2d)
 
-            # Bit-exact SubLN SwiGLU MLP
-            h_2d = h.reshape(B * T, self.d_model).contiguous()
-            mn = s4_mma_ext.int_rmsnorm(h_2d, blk["gamma2"], eps_int=1, out_rshift=self.ACT_RSHIFT)
-            m0, m1_h = s4_mma_ext.slice_radix16_hot_planes(mn, blk["hi_mlp_in"], blk["ih_mlp_in"])
-            gate_q10 = self._linear_scaled(m0, blk["w_gate"], blk["w_gate_mul"], m1_h, mode, split_k, _mk_tag(5039))
-            up_q10 = self._linear_scaled(m0, blk["w_up"], blk["w_up_mul"], m1_h, mode, split_k, _mk_tag(6043))
+            # Bit-exact SubLN SwiGLU MLP (fused rmsnorm-slice + int32 gate/up + fused Q16/residual down)
+            m0, m1_h = s4_mma_ext.int_rmsnorm_slice_radix16(
+                h_2d, blk["gamma2"], blk["hi_mlp_in"], blk["ih_mlp_in"],
+                eps_int=1, out_rshift=self.ACT_RSHIFT,
+            )
+            gate_q10 = self._linear_scaled(m0, blk["w_gate"], blk["w_gate_mul"], m1_h, mode, split_k, _mk_tag(5039), out_int32=True)
+            up_q10 = self._linear_scaled(m0, blk["w_up"], blk["w_up_mul"], m1_h, mode, split_k, _mk_tag(6043), out_int32=True)
             mlp_q12 = s4_mma_ext.int_swiglu(gate_q10, up_q10, in_rshift=0, out_rshift=8)
-            mlp_n = s4_mma_ext.int_rmsnorm(mlp_q12.to(torch.int64), blk["gamma_mlp_mid"], eps_int=1, out_rshift=self.ACT_RSHIFT)
-            u0, u1_h = s4_mma_ext.slice_radix16_hot_planes(mlp_n, blk["hi_mlp_mid"], blk["ih_mlp_mid"])
-            down_q12 = self._linear_scaled(u0, blk["w_down"], blk["w_down_mul"], u1_h, mode, split_k, _mk_tag(7057)).view(B, T, self.d_model)
-            h = h + down_q12
+            u0, u1_h = s4_mma_ext.int_rmsnorm_slice_radix16(
+                mlp_q12, blk["gamma_mlp_mid"], blk["hi_mlp_mid"], blk["ih_mlp_mid"],
+                eps_int=1, out_rshift=self.ACT_RSHIFT,
+            )
+            h_2d = self._linear_scaled(u0, blk["w_down"], blk["w_down_mul"], u1_h, mode, split_k, _mk_tag(7057), residual=h_2d)
 
-        hf = s4_mma_ext.int_rmsnorm(h.reshape(B * T, self.d_model).contiguous(), self.gamma_f, eps_int=1, out_rshift=self.ACT_RSHIFT)
-        f0, f1_h = s4_mma_ext.slice_radix16_hot_planes(hf, self.hi_lm, self.ih_lm)
+        f0, f1_h = s4_mma_ext.int_rmsnorm_slice_radix16(
+            h_2d, self.gamma_f, self.hi_lm, self.ih_lm, eps_int=1, out_rshift=self.ACT_RSHIFT,
+        )
 
         logits_raw = s4_lm_head_2plane_i64(f0, self.lm_w0, self.lm_w1, X1_hot_packed=f1_h, mode=mode, split_k=split_k)
         if qes_v2_cfg is not None:
@@ -626,6 +640,62 @@ def run_day3_kernel_bitexact_gate(dev_sm75: torch.device, dev_sm86: torch.device
         max_attn_diff = max(max_attn_diff, diff)
     assert max_attn_diff == 0, f"int_causal_attention cross-arch mismatch: {max_attn_diff}"
 
+    # 1b. Direct [B, T, H, 64] Zero-Transpose int32 Causal Attention (sm_86 B=8 T=128 vs sm_75 B=1 KV-cache vs BHTD int64)
+    Q_bthd = Q_cpu.transpose(1, 2).contiguous().to(torch.int32)
+    K_bthd = K_cpu.transpose(1, 2).contiguous().to(torch.int32)
+    V_bthd = V_cpu.transpose(1, 2).contiguous().to(torch.int32)
+    out_bthd_86 = s4_mma_ext.int_causal_attention_bthd(
+        Q_bthd.to(dev_sm86), K_bthd.to(dev_sm86), V_bthd.to(dev_sm86), q_offset=0
+    )[0].cpu()  # [T, H, D_h]
+    max_bthd_vs_bhtd = int((out_bthd_86.transpose(0, 1) - out_86).abs().max().item())
+    max_bthd_kv_diff = 0
+    for t in (0, 1, 15, 63, 127):
+        q_t = Q_bthd[:1, t : t + 1, :, :].contiguous().to(dev_sm75)
+        k_kv = K_bthd[:1, : t + 1, :, :].contiguous().to(dev_sm75)
+        v_kv = V_bthd[:1, : t + 1, :, :].contiguous().to(dev_sm75)
+        out_bthd_75_t = s4_mma_ext.int_causal_attention_bthd(q_t, k_kv, v_kv, q_offset=t)[0, 0, :, :].cpu()
+        diff = int((out_bthd_86[t, :, :] - out_bthd_75_t).abs().max().item())
+        max_bthd_kv_diff = max(max_bthd_kv_diff, diff)
+    assert max_bthd_vs_bhtd == 0 and max_bthd_kv_diff == 0, (
+        f"int_causal_attention_bthd mismatch: vs_bhtd={max_bthd_vs_bhtd}, kv={max_bthd_kv_diff}"
+    )
+
+    # 1c. Fused Q16 + Residual Epilogue (sm_86 sp24 sk=4 vs sm_75 dense sk=1) & Fused RMSNorm+Radix16 Slice
+    M_f, N_f, K_f = 32, 1024, 1024
+    H_f = torch.randint(-65536, 65536, (M_f, K_f), generator=g, dtype=torch.int64)
+    gam_f = torch.randint(2048, 8192, (K_f,), generator=g, dtype=torch.int32)
+    hi_f = torch.arange(0, 128 // 8, dtype=torch.int32)
+    ih_f = torch.zeros(K_f // 8, dtype=torch.uint8)
+    ih_f[: 128 // 8] = 1
+    x0_86, x1_86 = s4_mma_ext.int_rmsnorm_slice_radix16(
+        H_f.to(dev_sm86), gam_f.to(dev_sm86), hi_f.to(dev_sm86), ih_f.to(dev_sm86), eps_int=1, out_rshift=22
+    )
+    x0_75, x1_75 = s4_mma_ext.int_rmsnorm_slice_radix16(
+        H_f[:1].to(dev_sm75), gam_f.to(dev_sm75), hi_f.to(dev_sm75), ih_f.to(dev_sm75), eps_int=1, out_rshift=22
+    )
+    rmsnorm_slice_diff = max(
+        int((x0_86[:1].cpu().to(torch.int32) - x0_75.cpu().to(torch.int32)).abs().max().item()),
+        int((x1_86[:1].cpu().to(torch.int32) - x1_75.cpu().to(torch.int32)).abs().max().item()),
+    )
+    W_f = torch.randint(-7, 8, (N_f, K_f), generator=g, dtype=torch.int8)
+    Res_f = torch.randint(-100000, 100000, (M_f, N_f), generator=g, dtype=torch.int64)
+    wf86 = S4LinearWeight.from_int8(W_f, dev_sm86, sparse_24=True)
+    wf86.bind_hot_groups(hi_f.to(dev_sm86))
+    wf75 = S4LinearWeight.from_int8(W_f, dev_sm75, sparse_24=True)
+    wf75.bind_hot_groups(hi_f.to(dev_sm75))
+    y_ep_86 = s4_linear_i64(
+        x0_86, wf86, X1_hot_packed=x1_86, mode="sm86_sparse", split_k=4,
+        out_int32=False, mul_q16=12345, out_rshift=16, residual=Res_f.to(dev_sm86),
+    )
+    y_ep_75 = s4_linear_i64(
+        x0_75, wf75, X1_hot_packed=x1_75, mode="sm75_dense", split_k=1,
+        out_int32=False, mul_q16=12345, out_rshift=16, residual=Res_f[:1].to(dev_sm75),
+    )
+    epilogue_cross_diff = int((y_ep_86[:1].cpu() - y_ep_75.cpu()).abs().max().item())
+    assert rmsnorm_slice_diff == 0 and epilogue_cross_diff == 0, (
+        f"Fused op mismatch: rmsnorm_slice={rmsnorm_slice_diff}, epilogue={epilogue_cross_diff}"
+    )
+
     # 2. BitPlane-QES v2 Low-Rank Sub-LSB Kernel: sm_86 sp24 vs sm_75 dense vs CPU int64
     M, N, K, rank, shift_base = 32, 1024, 1024, 8, 5
     X_i8 = torch.randint(-8, 8, (M, K), generator=g, dtype=torch.int8)
@@ -661,12 +731,23 @@ def run_day3_kernel_bitexact_gate(dev_sm75: torch.device, dev_sm86: torch.device
 
     print(f"  [PASS] int_causal_attention (sm_86 B=8 T=128 vs sm_75 B=1 KV-cache): max_abs_diff = {max_attn_diff}")
     print(
+        f"  [PASS] int_causal_attention_bthd int32 (vs BHTD int64={max_bthd_vs_bhtd}, sm_86 B=8 vs sm_75 B=1 KV-cache={max_bthd_kv_diff})"
+    )
+    print(
+        f"  [PASS] Fused RMSNorm+Radix16 Slice (diff={rmsnorm_slice_diff}) & Fused GEMM Q16+Residual Epilogue "
+        f"(sm_86 sp24 sk=4 vs sm_75 dense sk=1, diff={epilogue_cross_diff})"
+    )
+    print(
         f"  [PASS] BitPlane-QES v2 Low-Rank r={rank} (sm_86 sp24 sk=4 vs sm_75 dense vs CPU int64): "
         f"cross_diff={qes_cross_diff}, antithetic_sym={qes_sym_diff}, cpu_diff={qes_cpu_diff}",
         flush=True,
     )
     return {
         "int_causal_attention_cross_diff": max_attn_diff,
+        "int_causal_attention_bthd_vs_bhtd_diff": max_bthd_vs_bhtd,
+        "int_causal_attention_bthd_kv_cross_diff": max_bthd_kv_diff,
+        "int_rmsnorm_slice_radix16_cross_diff": rmsnorm_slice_diff,
+        "fused_gemm_q16_residual_cross_diff": epilogue_cross_diff,
         "qes_v2_lowrank_cross_diff": qes_cross_diff,
         "qes_v2_antithetic_sym_diff": qes_sym_diff,
         "qes_v2_cpu_ref_diff": qes_cpu_diff,
@@ -777,8 +858,8 @@ def run_scaled_drift_and_speed_test(dev_sm75: torch.device, dev_sm86: torch.devi
     # Batched Forward Throughput Comparison on RTX 3080 (B=32, T=128 -> M=4096 tokens)
     speed_rows = []
     for cfg_name, nL, Dm, Dff, nh in [
-        ("12L_D1024_101M", 12, 1024, 2048, 16),
-        ("4L_D2048_142M", 4, 2048, 4096, 32),
+        ("12L_D1024_128M", 12, 1024, 2048, 16),
+        ("4L_D2048_170M", 4, 2048, 4096, 32),
     ]:
         torch.manual_seed(777)
         m = FP16CausalTransformer(n_layers=nL, d_model=Dm, d_ff=Dff, n_heads=nh, vocab=1024, max_len=256)

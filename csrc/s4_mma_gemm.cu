@@ -111,6 +111,15 @@ __device__ __forceinline__ void swizzle_cta_mn(
     pid_n = rem / group_size_m;
 }
 
+__device__ __forceinline__ int64_t apply_s4_epilogue(
+    int64_t val, int64_t mul_q16, int out_rshift, int64_t res) {
+    if (mul_q16 > 0) {
+        int64_t rnd = (out_rshift > 0) ? (1LL << (out_rshift - 1)) : 0LL;
+        val = (val * mul_q16 + rnd) >> out_rshift;
+    }
+    return val + res;
+}
+
 // ---------------------------------------------------------------------------
 // 1. sm_86 DENSE s4.s4 -> .s32 -> .s64 (or .s32) GEMM (m16n8k64)
 //    2 CTAs/SM, 0 spills, single-loop hot-plane fusion, static stage offsets
@@ -126,7 +135,10 @@ s4_gemm_dense_sm86_kernel(
     int32_t* __restrict__ out_i32,
     int M, int N, int K, int K_hot,
     int grid_m, int grid_n,
-    int split_k) {
+    int split_k,
+    int64_t mul_q16,
+    int out_rshift,
+    const int64_t* __restrict__ residual_i64) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int BK = 128;
     constexpr int BK_B = BK / 2;
@@ -303,6 +315,7 @@ s4_gemm_dense_sm86_kernel(
 
     int group_id = lane >> 2;
     int tid4 = lane & 3;
+    const bool has_epi = (mul_q16 > 0) || (residual_i64 != nullptr);
 
     if constexpr (OUT_I64) {
         int64_t* dst_base = out_i64 + (size_t)split_idx * M * N;
@@ -315,16 +328,38 @@ s4_gemm_dense_sm86_kernel(
                 int c0 = block_n + warp_n + wn * 8 + (tid4 << 1);
                 if (c0 + 1 < N) {
                     if (r0 < M) {
-                        *reinterpret_cast<longlong2*>(dst_base + (size_t)r0 * N + c0) =
-                            make_longlong2(cvt_s64_s32(acc[wm][wn][0]), cvt_s64_s32(acc[wm][wn][1]));
+                        size_t off = (size_t)r0 * N + c0;
+                        int64_t v0 = cvt_s64_s32(acc[wm][wn][0]);
+                        int64_t v1 = cvt_s64_s32(acc[wm][wn][1]);
+                        if (has_epi) {
+                            longlong2 rv = residual_i64 ? *reinterpret_cast<const longlong2*>(residual_i64 + off) : make_longlong2(0LL, 0LL);
+                            v0 = apply_s4_epilogue(v0, mul_q16, out_rshift, rv.x);
+                            v1 = apply_s4_epilogue(v1, mul_q16, out_rshift, rv.y);
+                        }
+                        *reinterpret_cast<longlong2*>(dst_base + off) = make_longlong2(v0, v1);
                     }
                     if (r1 < M) {
-                        *reinterpret_cast<longlong2*>(dst_base + (size_t)r1 * N + c0) =
-                            make_longlong2(cvt_s64_s32(acc[wm][wn][2]), cvt_s64_s32(acc[wm][wn][3]));
+                        size_t off = (size_t)r1 * N + c0;
+                        int64_t v2 = cvt_s64_s32(acc[wm][wn][2]);
+                        int64_t v3 = cvt_s64_s32(acc[wm][wn][3]);
+                        if (has_epi) {
+                            longlong2 rv = residual_i64 ? *reinterpret_cast<const longlong2*>(residual_i64 + off) : make_longlong2(0LL, 0LL);
+                            v2 = apply_s4_epilogue(v2, mul_q16, out_rshift, rv.x);
+                            v3 = apply_s4_epilogue(v3, mul_q16, out_rshift, rv.y);
+                        }
+                        *reinterpret_cast<longlong2*>(dst_base + off) = make_longlong2(v2, v3);
                     }
                 } else if (c0 < N) {
-                    if (r0 < M) dst_base[(size_t)r0 * N + c0] = cvt_s64_s32(acc[wm][wn][0]);
-                    if (r1 < M) dst_base[(size_t)r1 * N + c0] = cvt_s64_s32(acc[wm][wn][2]);
+                    if (r0 < M) {
+                        size_t off = (size_t)r0 * N + c0;
+                        int64_t v0 = cvt_s64_s32(acc[wm][wn][0]);
+                        dst_base[off] = has_epi ? apply_s4_epilogue(v0, mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v0;
+                    }
+                    if (r1 < M) {
+                        size_t off = (size_t)r1 * N + c0;
+                        int64_t v2 = cvt_s64_s32(acc[wm][wn][2]);
+                        dst_base[off] = has_epi ? apply_s4_epilogue(v2, mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v2;
+                    }
                 }
             }
         }
@@ -338,16 +373,36 @@ s4_gemm_dense_sm86_kernel(
                 int c0 = block_n + warp_n + wn * 8 + (tid4 << 1);
                 if (c0 + 1 < N) {
                     if (r0 < M) {
-                        *reinterpret_cast<int2*>(out_i32 + (size_t)r0 * N + c0) =
-                            make_int2(acc[wm][wn][0], acc[wm][wn][1]);
+                        size_t off = (size_t)r0 * N + c0;
+                        int32_t v0 = acc[wm][wn][0], v1 = acc[wm][wn][1];
+                        if (has_epi) {
+                            longlong2 rv = residual_i64 ? *reinterpret_cast<const longlong2*>(residual_i64 + off) : make_longlong2(0LL, 0LL);
+                            v0 = (int32_t)apply_s4_epilogue(cvt_s64_s32(v0), mul_q16, out_rshift, rv.x);
+                            v1 = (int32_t)apply_s4_epilogue(cvt_s64_s32(v1), mul_q16, out_rshift, rv.y);
+                        }
+                        *reinterpret_cast<int2*>(out_i32 + off) = make_int2(v0, v1);
                     }
                     if (r1 < M) {
-                        *reinterpret_cast<int2*>(out_i32 + (size_t)r1 * N + c0) =
-                            make_int2(acc[wm][wn][2], acc[wm][wn][3]);
+                        size_t off = (size_t)r1 * N + c0;
+                        int32_t v2 = acc[wm][wn][2], v3 = acc[wm][wn][3];
+                        if (has_epi) {
+                            longlong2 rv = residual_i64 ? *reinterpret_cast<const longlong2*>(residual_i64 + off) : make_longlong2(0LL, 0LL);
+                            v2 = (int32_t)apply_s4_epilogue(cvt_s64_s32(v2), mul_q16, out_rshift, rv.x);
+                            v3 = (int32_t)apply_s4_epilogue(cvt_s64_s32(v3), mul_q16, out_rshift, rv.y);
+                        }
+                        *reinterpret_cast<int2*>(out_i32 + off) = make_int2(v2, v3);
                     }
                 } else if (c0 < N) {
-                    if (r0 < M) out_i32[(size_t)r0 * N + c0] = acc[wm][wn][0];
-                    if (r1 < M) out_i32[(size_t)r1 * N + c0] = acc[wm][wn][2];
+                    if (r0 < M) {
+                        size_t off = (size_t)r0 * N + c0;
+                        int32_t v0 = acc[wm][wn][0];
+                        out_i32[off] = has_epi ? (int32_t)apply_s4_epilogue(cvt_s64_s32(v0), mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v0;
+                    }
+                    if (r1 < M) {
+                        size_t off = (size_t)r1 * N + c0;
+                        int32_t v2 = acc[wm][wn][2];
+                        out_i32[off] = has_epi ? (int32_t)apply_s4_epilogue(cvt_s64_s32(v2), mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v2;
+                    }
                 }
             }
         }
@@ -373,7 +428,10 @@ s4_gemm_sparse_sm86_kernel(
     int32_t* __restrict__ out_i32,
     int M, int N, int K, int K_hot,
     int grid_m, int grid_n,
-    int split_k) {
+    int split_k,
+    int64_t mul_q16,
+    int out_rshift,
+    const int64_t* __restrict__ residual_i64) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int BK = 128;
     constexpr int W_BK_B = BK / 4;
@@ -574,6 +632,7 @@ s4_gemm_sparse_sm86_kernel(
 
     int group_id = lane >> 2;
     int tid4 = lane & 3;
+    const bool has_epi = (mul_q16 > 0) || (residual_i64 != nullptr);
 
     if constexpr (OUT_I64) {
         int64_t* dst_base = out_i64 + (size_t)split_idx * M * N;
@@ -588,12 +647,28 @@ s4_gemm_sparse_sm86_kernel(
                 int gn0 = block_n + warp_n + wn * 16 + group_id;
                 int gn1 = gn0 + 8;
                 if (gn0 < N) {
-                    if (v_m0) dst_base[(size_t)gm0 * N + gn0] = cvt_s64_s32(acc[wn][wm][0]);
-                    if (v_m1) dst_base[(size_t)gm1 * N + gn0] = cvt_s64_s32(acc[wn][wm][1]);
+                    if (v_m0) {
+                        size_t off = (size_t)gm0 * N + gn0;
+                        int64_t v = cvt_s64_s32(acc[wn][wm][0]);
+                        dst_base[off] = has_epi ? apply_s4_epilogue(v, mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v;
+                    }
+                    if (v_m1) {
+                        size_t off = (size_t)gm1 * N + gn0;
+                        int64_t v = cvt_s64_s32(acc[wn][wm][1]);
+                        dst_base[off] = has_epi ? apply_s4_epilogue(v, mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v;
+                    }
                 }
                 if (gn1 < N) {
-                    if (v_m0) dst_base[(size_t)gm0 * N + gn1] = cvt_s64_s32(acc[wn][wm][2]);
-                    if (v_m1) dst_base[(size_t)gm1 * N + gn1] = cvt_s64_s32(acc[wn][wm][3]);
+                    if (v_m0) {
+                        size_t off = (size_t)gm0 * N + gn1;
+                        int64_t v = cvt_s64_s32(acc[wn][wm][2]);
+                        dst_base[off] = has_epi ? apply_s4_epilogue(v, mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v;
+                    }
+                    if (v_m1) {
+                        size_t off = (size_t)gm1 * N + gn1;
+                        int64_t v = cvt_s64_s32(acc[wn][wm][3]);
+                        dst_base[off] = has_epi ? apply_s4_epilogue(v, mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v;
+                    }
                 }
             }
         }
@@ -609,12 +684,28 @@ s4_gemm_sparse_sm86_kernel(
                 int gn0 = block_n + warp_n + wn * 16 + group_id;
                 int gn1 = gn0 + 8;
                 if (gn0 < N) {
-                    if (v_m0) out_i32[(size_t)gm0 * N + gn0] = acc[wn][wm][0];
-                    if (v_m1) out_i32[(size_t)gm1 * N + gn0] = acc[wn][wm][1];
+                    if (v_m0) {
+                        size_t off = (size_t)gm0 * N + gn0;
+                        int32_t v = acc[wn][wm][0];
+                        out_i32[off] = has_epi ? (int32_t)apply_s4_epilogue(cvt_s64_s32(v), mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v;
+                    }
+                    if (v_m1) {
+                        size_t off = (size_t)gm1 * N + gn0;
+                        int32_t v = acc[wn][wm][1];
+                        out_i32[off] = has_epi ? (int32_t)apply_s4_epilogue(cvt_s64_s32(v), mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v;
+                    }
                 }
                 if (gn1 < N) {
-                    if (v_m0) out_i32[(size_t)gm0 * N + gn1] = acc[wn][wm][2];
-                    if (v_m1) out_i32[(size_t)gm1 * N + gn1] = acc[wn][wm][3];
+                    if (v_m0) {
+                        size_t off = (size_t)gm0 * N + gn1;
+                        int32_t v = acc[wn][wm][2];
+                        out_i32[off] = has_epi ? (int32_t)apply_s4_epilogue(cvt_s64_s32(v), mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v;
+                    }
+                    if (v_m1) {
+                        size_t off = (size_t)gm1 * N + gn1;
+                        int32_t v = acc[wn][wm][3];
+                        out_i32[off] = has_epi ? (int32_t)apply_s4_epilogue(cvt_s64_s32(v), mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v;
+                    }
                 }
             }
         }
@@ -637,7 +728,10 @@ s4_gemm_dense_sm75_kernel(
     int32_t* __restrict__ out_i32,
     int M, int N, int K, int K_hot,
     int grid_m, int grid_n,
-    int split_k) {
+    int split_k,
+    int64_t mul_q16,
+    int out_rshift,
+    const int64_t* __restrict__ residual_i64) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BK = 128;
     constexpr int BK_B = BK / 2;
@@ -843,6 +937,7 @@ s4_gemm_dense_sm75_kernel(
 
     int group_id = lane >> 2;
     int tid4 = lane & 3;
+    const bool has_epi = (mul_q16 > 0) || (residual_i64 != nullptr);
 
     if constexpr (OUT_I64) {
         int64_t* dst_base = out_i64 + (size_t)split_idx * M * N;
@@ -854,10 +949,19 @@ s4_gemm_dense_sm75_kernel(
                 for (int wn = 0; wn < MMA_N; ++wn) {
                     int c0 = block_n + warp_n + wn * 8 + (tid4 << 1);
                     if (c0 + 1 < N) {
-                        *reinterpret_cast<longlong2*>(dst_base + (size_t)r * N + c0) =
-                            make_longlong2(cvt_s64_s32(acc[wm][wn][0]), cvt_s64_s32(acc[wm][wn][1]));
+                        size_t off = (size_t)r * N + c0;
+                        int64_t v0 = cvt_s64_s32(acc[wm][wn][0]);
+                        int64_t v1 = cvt_s64_s32(acc[wm][wn][1]);
+                        if (has_epi) {
+                            longlong2 rv = residual_i64 ? *reinterpret_cast<const longlong2*>(residual_i64 + off) : make_longlong2(0LL, 0LL);
+                            v0 = apply_s4_epilogue(v0, mul_q16, out_rshift, rv.x);
+                            v1 = apply_s4_epilogue(v1, mul_q16, out_rshift, rv.y);
+                        }
+                        *reinterpret_cast<longlong2*>(dst_base + off) = make_longlong2(v0, v1);
                     } else if (c0 < N) {
-                        dst_base[(size_t)r * N + c0] = cvt_s64_s32(acc[wm][wn][0]);
+                        size_t off = (size_t)r * N + c0;
+                        int64_t v0 = cvt_s64_s32(acc[wm][wn][0]);
+                        dst_base[off] = has_epi ? apply_s4_epilogue(v0, mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v0;
                     }
                 }
             }
@@ -871,10 +975,18 @@ s4_gemm_dense_sm75_kernel(
                 for (int wn = 0; wn < MMA_N; ++wn) {
                     int c0 = block_n + warp_n + wn * 8 + (tid4 << 1);
                     if (c0 + 1 < N) {
-                        *reinterpret_cast<int2*>(out_i32 + (size_t)r * N + c0) =
-                            make_int2(acc[wm][wn][0], acc[wm][wn][1]);
+                        size_t off = (size_t)r * N + c0;
+                        int32_t v0 = acc[wm][wn][0], v1 = acc[wm][wn][1];
+                        if (has_epi) {
+                            longlong2 rv = residual_i64 ? *reinterpret_cast<const longlong2*>(residual_i64 + off) : make_longlong2(0LL, 0LL);
+                            v0 = (int32_t)apply_s4_epilogue(cvt_s64_s32(v0), mul_q16, out_rshift, rv.x);
+                            v1 = (int32_t)apply_s4_epilogue(cvt_s64_s32(v1), mul_q16, out_rshift, rv.y);
+                        }
+                        *reinterpret_cast<int2*>(out_i32 + off) = make_int2(v0, v1);
                     } else if (c0 < N) {
-                        out_i32[(size_t)r * N + c0] = acc[wm][wn][0];
+                        size_t off = (size_t)r * N + c0;
+                        int32_t v0 = acc[wm][wn][0];
+                        out_i32[off] = has_epi ? (int32_t)apply_s4_epilogue(cvt_s64_s32(v0), mul_q16, out_rshift, residual_i64 ? residual_i64[off] : 0LL) : v0;
                     }
                 }
             }
@@ -884,20 +996,31 @@ s4_gemm_dense_sm75_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Deterministic exact int64 Split-K reduction & Radix-16 plane adder
+// 4. Deterministic exact int64 Split-K reduction (+ fused Q16 epilogue!) & Radix-16 plane adder
 // ---------------------------------------------------------------------------
 __global__ void reduce_splitk_i64_kernel(
     const int64_t* __restrict__ partials,
-    int64_t* __restrict__ out,
+    int64_t* __restrict__ out_i64,
+    int32_t* __restrict__ out_i32,
     int64_t MN,
-    int split_k) {
+    int split_k,
+    int64_t mul_q16,
+    int out_rshift,
+    const int64_t* __restrict__ residual_i64) {
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= MN) return;
     int64_t sum = 0;
     for (int s = 0; s < split_k; ++s) {
         sum += partials[(size_t)s * MN + idx];
     }
-    out[idx] = sum;
+    if (mul_q16 > 0 || residual_i64 != nullptr) {
+        sum = apply_s4_epilogue(sum, mul_q16, out_rshift, residual_i64 ? residual_i64[idx] : 0LL);
+    }
+    if (out_i32 != nullptr) {
+        out_i32[idx] = (int32_t)sum;
+    } else {
+        out_i64[idx] = sum;
+    }
 }
 
 __global__ void add_shifted_i64_kernel(
@@ -934,24 +1057,26 @@ static void dispatch_dense_sm86(
     const uint8_t* X1_hot, const uint8_t* W_hot,
     int64_t* target_i64, int32_t* target_i32,
     int M, int N, int K, int K_hot,
-    int eff_split_k, int device_id, cudaStream_t stream) {
+    int eff_split_k,
+    int64_t mul_q16, int out_rshift, const int64_t* residual_i64,
+    int device_id, cudaStream_t stream) {
     if (M <= 16) {
         constexpr int BM = 16, BN = 64, WM = 1, WN = 4;
         int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
         s4_gemm_dense_sm86_kernel<BM, BN, WM, WN, OUT_I64><<<dim3(gm * gn, eff_split_k), WM * WN * 32, 0, stream>>>(
-            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k);
+            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k, mul_q16, out_rshift, residual_i64);
     } else if (M <= 64) {
         constexpr int BM = 32, BN = 64, WM = 2, WN = 2;
         int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
         s4_gemm_dense_sm86_kernel<BM, BN, WM, WN, OUT_I64><<<dim3(gm * gn, eff_split_k), WM * WN * 32, 0, stream>>>(
-            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k);
+            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k, mul_q16, out_rshift, residual_i64);
     } else {
         constexpr int BM = 128, BN = 128, WM = 2, WN = 4;
         auto fn = s4_gemm_dense_sm86_kernel<BM, BN, WM, WN, OUT_I64>;
         set_carveout_once(fn, device_id);
         int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
         fn<<<dim3(gm * gn, eff_split_k), WM * WN * 32, 0, stream>>>(
-            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k);
+            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k, mul_q16, out_rshift, residual_i64);
     }
 }
 
@@ -965,6 +1090,9 @@ extern "C" int launch_s4_gemm_dense_sm86(
     int64_t* partials,
     int M, int N, int K, int K_hot,
     int split_k,
+    int64_t mul_q16,
+    int out_rshift,
+    const int64_t* residual_i64,
     int device_id,
     cudaStream_t stream) {
     cudaError_t err = cudaSetDevice(device_id);
@@ -975,15 +1103,19 @@ extern "C" int launch_s4_gemm_dense_sm86(
 
     if (Y_out_i32 != nullptr && eff_split_k == 1) {
         dispatch_dense_sm86<false>(X_packed, W_packed, X1_hot_packed, W_hot_packed,
-                                   nullptr, Y_out_i32, M, N, K, K_hot, 1, device_id, stream);
-    } else {
-        int64_t* target = (eff_split_k > 1) ? partials : Y_out_i64;
+                                   nullptr, Y_out_i32, M, N, K, K_hot, 1,
+                                   mul_q16, out_rshift, residual_i64, device_id, stream);
+    } else if (eff_split_k == 1) {
         dispatch_dense_sm86<true>(X_packed, W_packed, X1_hot_packed, W_hot_packed,
-                                  target, nullptr, M, N, K, K_hot, eff_split_k, device_id, stream);
-        if (eff_split_k > 1) {
-            int64_t MN = (int64_t)M * N;
-            reduce_splitk_i64_kernel<<<(int)((MN + 255) / 256), 256, 0, stream>>>(partials, Y_out_i64, MN, eff_split_k);
-        }
+                                  Y_out_i64, nullptr, M, N, K, K_hot, 1,
+                                  mul_q16, out_rshift, residual_i64, device_id, stream);
+    } else {
+        dispatch_dense_sm86<true>(X_packed, W_packed, X1_hot_packed, W_hot_packed,
+                                  partials, nullptr, M, N, K, K_hot, eff_split_k,
+                                  0LL, 0, nullptr, device_id, stream);
+        int64_t MN = (int64_t)M * N;
+        reduce_splitk_i64_kernel<<<(int)((MN + 255) / 256), 256, 0, stream>>>(
+            partials, Y_out_i64, Y_out_i32, MN, eff_split_k, mul_q16, out_rshift, residual_i64);
     }
     return (int)cudaGetLastError();
 }
@@ -994,25 +1126,27 @@ static void dispatch_sparse_sm86(
     const uint8_t* X1_hot, const uint8_t* W_hot_comp, const uint32_t* E_hot_meta,
     int64_t* target_i64, int32_t* target_i32,
     int M, int N, int K, int K_hot,
-    int eff_split_k, int device_id, cudaStream_t stream) {
+    int eff_split_k,
+    int64_t mul_q16, int out_rshift, const int64_t* residual_i64,
+    int device_id, cudaStream_t stream) {
     if (M <= 8) {
         constexpr int BN = 64, BM = 8, WN = 4, WM = 1;
         int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
         s4_gemm_sparse_sm86_kernel<BN, BM, WN, WM, OUT_I64><<<dim3(gm * gn, eff_split_k), WN * WM * 32, 0, stream>>>(
             X, W_comp, E_meta, X1_hot, W_hot_comp, E_hot_meta,
-            target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k);
+            target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k, mul_q16, out_rshift, residual_i64);
     } else if (M <= 16) {
         constexpr int BN = 64, BM = 16, WN = 2, WM = 2;
         int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
         s4_gemm_sparse_sm86_kernel<BN, BM, WN, WM, OUT_I64><<<dim3(gm * gn, eff_split_k), WN * WM * 32, 0, stream>>>(
             X, W_comp, E_meta, X1_hot, W_hot_comp, E_hot_meta,
-            target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k);
+            target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k, mul_q16, out_rshift, residual_i64);
     } else if (M <= 64) {
         constexpr int BN = 64, BM = 32, WN = 2, WM = 2;
         int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
         s4_gemm_sparse_sm86_kernel<BN, BM, WN, WM, OUT_I64><<<dim3(gm * gn, eff_split_k), WN * WM * 32, 0, stream>>>(
             X, W_comp, E_meta, X1_hot, W_hot_comp, E_hot_meta,
-            target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k);
+            target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k, mul_q16, out_rshift, residual_i64);
     } else {
         constexpr int BN = 128, BM = 128, WN = 2, WM = 4;
         auto fn = s4_gemm_sparse_sm86_kernel<BN, BM, WN, WM, OUT_I64>;
@@ -1020,7 +1154,7 @@ static void dispatch_sparse_sm86(
         int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
         fn<<<dim3(gm * gn, eff_split_k), WN * WM * 32, 0, stream>>>(
             X, W_comp, E_meta, X1_hot, W_hot_comp, E_hot_meta,
-            target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k);
+            target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k, mul_q16, out_rshift, residual_i64);
     }
 }
 
@@ -1036,6 +1170,9 @@ extern "C" int launch_s4_gemm_sparse_sm86(
     int64_t* partials,
     int M, int N, int K, int K_hot,
     int split_k,
+    int64_t mul_q16,
+    int out_rshift,
+    const int64_t* residual_i64,
     int device_id,
     cudaStream_t stream) {
     cudaError_t err = cudaSetDevice(device_id);
@@ -1046,15 +1183,19 @@ extern "C" int launch_s4_gemm_sparse_sm86(
 
     if (Y_out_i32 != nullptr && eff_split_k == 1) {
         dispatch_sparse_sm86<false>(X_packed, W_comp, E_meta, X1_hot_packed, W_hot_comp, E_hot_meta,
-                                    nullptr, Y_out_i32, M, N, K, K_hot, 1, device_id, stream);
-    } else {
-        int64_t* target = (eff_split_k > 1) ? partials : Y_out_i64;
+                                    nullptr, Y_out_i32, M, N, K, K_hot, 1,
+                                    mul_q16, out_rshift, residual_i64, device_id, stream);
+    } else if (eff_split_k == 1) {
         dispatch_sparse_sm86<true>(X_packed, W_comp, E_meta, X1_hot_packed, W_hot_comp, E_hot_meta,
-                                   target, nullptr, M, N, K, K_hot, eff_split_k, device_id, stream);
-        if (eff_split_k > 1) {
-            int64_t MN = (int64_t)M * N;
-            reduce_splitk_i64_kernel<<<(int)((MN + 255) / 256), 256, 0, stream>>>(partials, Y_out_i64, MN, eff_split_k);
-        }
+                                   Y_out_i64, nullptr, M, N, K, K_hot, 1,
+                                   mul_q16, out_rshift, residual_i64, device_id, stream);
+    } else {
+        dispatch_sparse_sm86<true>(X_packed, W_comp, E_meta, X1_hot_packed, W_hot_comp, E_hot_meta,
+                                   partials, nullptr, M, N, K, K_hot, eff_split_k,
+                                   0LL, 0, nullptr, device_id, stream);
+        int64_t MN = (int64_t)M * N;
+        reduce_splitk_i64_kernel<<<(int)((MN + 255) / 256), 256, 0, stream>>>(
+            partials, Y_out_i64, Y_out_i32, MN, eff_split_k, mul_q16, out_rshift, residual_i64);
     }
     return (int)cudaGetLastError();
 }
@@ -1065,29 +1206,31 @@ static void dispatch_dense_sm75(
     const uint8_t* X1_hot, const uint8_t* W_hot,
     int64_t* target_i64, int32_t* target_i32,
     int M, int N, int K, int K_hot,
-    int eff_split_k, int device_id, cudaStream_t stream) {
+    int eff_split_k,
+    int64_t mul_q16, int out_rshift, const int64_t* residual_i64,
+    int device_id, cudaStream_t stream) {
     if (M <= 8) {
         constexpr int BM = 8, BN = 64, WM = 1, WN = 4;
         int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
         s4_gemm_dense_sm75_kernel<BM, BN, WM, WN, OUT_I64><<<dim3(gm * gn, eff_split_k), WM * WN * 32, 0, stream>>>(
-            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k);
+            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k, mul_q16, out_rshift, residual_i64);
     } else if (M <= 16) {
         constexpr int BM = 16, BN = 64, WM = 1, WN = 4;
         int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
         s4_gemm_dense_sm75_kernel<BM, BN, WM, WN, OUT_I64><<<dim3(gm * gn, eff_split_k), WM * WN * 32, 0, stream>>>(
-            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k);
+            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k, mul_q16, out_rshift, residual_i64);
     } else if (M <= 64) {
         constexpr int BM = 32, BN = 64, WM = 1, WN = 4;
         int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
         s4_gemm_dense_sm75_kernel<BM, BN, WM, WN, OUT_I64><<<dim3(gm * gn, eff_split_k), WM * WN * 32, 0, stream>>>(
-            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k);
+            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k, mul_q16, out_rshift, residual_i64);
     } else {
         constexpr int BM = 128, BN = 128, WM = 2, WN = 4;
         auto fn = s4_gemm_dense_sm75_kernel<BM, BN, WM, WN, OUT_I64>;
         set_carveout_once(fn, device_id);
         int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
         fn<<<dim3(gm * gn, eff_split_k), WM * WN * 32, 0, stream>>>(
-            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k);
+            X, W, X1_hot, W_hot, target_i64, target_i32, M, N, K, K_hot, gm, gn, eff_split_k, mul_q16, out_rshift, residual_i64);
     }
 }
 
@@ -1101,6 +1244,9 @@ extern "C" int launch_s4_gemm_dense_sm75(
     int64_t* partials,
     int M, int N, int K, int K_hot,
     int split_k,
+    int64_t mul_q16,
+    int out_rshift,
+    const int64_t* residual_i64,
     int device_id,
     cudaStream_t stream) {
     cudaError_t err = cudaSetDevice(device_id);
@@ -1111,15 +1257,19 @@ extern "C" int launch_s4_gemm_dense_sm75(
 
     if (Y_out_i32 != nullptr && eff_split_k == 1) {
         dispatch_dense_sm75<false>(X_packed, W_packed, X1_hot_packed, W_hot_packed,
-                                   nullptr, Y_out_i32, M, N, K, K_hot, 1, device_id, stream);
-    } else {
-        int64_t* target = (eff_split_k > 1) ? partials : Y_out_i64;
+                                   nullptr, Y_out_i32, M, N, K, K_hot, 1,
+                                   mul_q16, out_rshift, residual_i64, device_id, stream);
+    } else if (eff_split_k == 1) {
         dispatch_dense_sm75<true>(X_packed, W_packed, X1_hot_packed, W_hot_packed,
-                                  target, nullptr, M, N, K, K_hot, eff_split_k, device_id, stream);
-        if (eff_split_k > 1) {
-            int64_t MN = (int64_t)M * N;
-            reduce_splitk_i64_kernel<<<(int)((MN + 255) / 256), 256, 0, stream>>>(partials, Y_out_i64, MN, eff_split_k);
-        }
+                                  Y_out_i64, nullptr, M, N, K, K_hot, 1,
+                                  mul_q16, out_rshift, residual_i64, device_id, stream);
+    } else {
+        dispatch_dense_sm75<true>(X_packed, W_packed, X1_hot_packed, W_hot_packed,
+                                  partials, nullptr, M, N, K, K_hot, eff_split_k,
+                                  0LL, 0, nullptr, device_id, stream);
+        int64_t MN = (int64_t)M * N;
+        reduce_splitk_i64_kernel<<<(int)((MN + 255) / 256), 256, 0, stream>>>(
+            partials, Y_out_i64, Y_out_i32, MN, eff_split_k, mul_q16, out_rshift, residual_i64);
     }
     return (int)cudaGetLastError();
 }

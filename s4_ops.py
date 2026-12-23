@@ -188,12 +188,17 @@ def s4_linear_i64(
     mode: str = "auto",
     split_k: int = 1,
     out_int32: bool = False,
+    mul_q16: int = 0,
+    out_rshift: int = 16,
+    residual: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Empirical Law 1 Asymmetric Hot-Mask 2nd Radix-16 Plane Linear Layer:
       Y_s64 = MMA_s4(X0, W0^T) + 16 * MMA_s4(X1_hot, W0_hot^T)
-    Exact int64 (default) or exact int32 (matching torch._int_mm width) output across
-    sm_86 sparse (m16n8k128), sm_86 dense (m16n8k64), and sm_75 dense (m8n8k32).
+    Optional fused register epilogue:
+      Y_out = ((Y_s64 * mul_q16 + (1 << (out_rshift - 1))) >> out_rshift) + residual
+    Exact int64 (default) or exact int32 output across sm_86 sparse (m16n8k128),
+    sm_86 dense (m16n8k64), and sm_75 dense (m8n8k32).
     """
     if mode == "auto":
         major, minor = get_device_sm(X0_packed.device)
@@ -212,24 +217,34 @@ def s4_linear_i64(
             return s4_mma_ext.s4_gemm_sparse_sm86(
                 X0_packed, weight.W_comp, weight.E_meta, split_k,
                 X1_hot_packed, weight.W_hot_comp, weight.E_hot_meta, out_int32,
+                mul_q16, out_rshift, residual,
             )
         return s4_mma_ext.s4_gemm_sparse_sm86(
-            X0_packed, weight.W_comp, weight.E_meta, split_k, None, None, None, out_int32
+            X0_packed, weight.W_comp, weight.E_meta, split_k, None, None, None, out_int32,
+            mul_q16, out_rshift, residual,
         )
     elif mode == "sm86_dense":
         if use_hot:
             assert weight.W_hot_dense is not None
             return s4_mma_ext.s4_gemm_dense_sm86(
-                X0_packed, weight.W_dense, split_k, X1_hot_packed, weight.W_hot_dense, out_int32
+                X0_packed, weight.W_dense, split_k, X1_hot_packed, weight.W_hot_dense, out_int32,
+                mul_q16, out_rshift, residual,
             )
-        return s4_mma_ext.s4_gemm_dense_sm86(X0_packed, weight.W_dense, split_k, None, None, out_int32)
+        return s4_mma_ext.s4_gemm_dense_sm86(
+            X0_packed, weight.W_dense, split_k, None, None, out_int32,
+            mul_q16, out_rshift, residual,
+        )
     elif mode == "sm75_dense":
         if use_hot:
             assert weight.W_hot_dense is not None
             return s4_mma_ext.s4_gemm_dense_sm75(
-                X0_packed, weight.W_dense, split_k, X1_hot_packed, weight.W_hot_dense, out_int32
+                X0_packed, weight.W_dense, split_k, X1_hot_packed, weight.W_hot_dense, out_int32,
+                mul_q16, out_rshift, residual,
             )
-        return s4_mma_ext.s4_gemm_dense_sm75(X0_packed, weight.W_dense, split_k, None, None, out_int32)
+        return s4_mma_ext.s4_gemm_dense_sm75(
+            X0_packed, weight.W_dense, split_k, None, None, out_int32,
+            mul_q16, out_rshift, residual,
+        )
     else:
         raise ValueError(f"Unknown mode: {mode}")
 

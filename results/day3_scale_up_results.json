@@ -1,6 +1,10 @@
 {
   "day3_kernel_bitexact_gate": {
     "int_causal_attention_cross_diff": 0,
+    "int_causal_attention_bthd_vs_bhtd_diff": 0,
+    "int_causal_attention_bthd_kv_cross_diff": 0,
+    "int_rmsnorm_slice_radix16_cross_diff": 0,
+    "fused_gemm_q16_residual_cross_diff": 0,
     "qes_v2_lowrank_cross_diff": 0,
     "qes_v2_antithetic_sym_diff": 0,
     "qes_v2_cpu_ref_diff": 0
@@ -55,20 +59,20 @@
     ],
     "batched_forward_speed": [
       {
-        "config": "12L_D1024_101M",
-        "fp16_ms": 33.6,
-        "zerodrift_ms": 83.86,
-        "fp16_tok_s": 121908.0,
-        "zerodrift_tok_s": 48845.0,
-        "speedup_vs_fp16": 0.4
+        "config": "12L_D1024_128M",
+        "fp16_ms": 32.35,
+        "zerodrift_ms": 31.39,
+        "fp16_tok_s": 126612.0,
+        "zerodrift_tok_s": 130475.0,
+        "speedup_vs_fp16": 1.03
       },
       {
-        "config": "4L_D2048_142M",
-        "fp16_ms": 28.81,
-        "zerodrift_ms": 56.57,
-        "fp16_tok_s": 142179.0,
-        "zerodrift_tok_s": 72401.0,
-        "speedup_vs_fp16": 0.51
+        "config": "4L_D2048_170M",
+        "fp16_ms": 28.13,
+        "zerodrift_ms": 22.2,
+        "fp16_tok_s": 145633.0,
+        "zerodrift_tok_s": 184472.0,
+        "speedup_vs_fp16": 1.27
       }
     ]
   },
@@ -85,8 +89,8 @@
   "ste_zerodrift_logit_cosine": 0.9978712797164917,
   "arm_a_fp16_grpo": {
     "arm": "FP16_GRPO_52M",
-    "wall_s": 83.43058174199541,
-    "tok_per_s": 1841.0515280236177,
+    "wall_s": 81.77091477200156,
+    "tok_per_s": 1878.418511377505,
     "mean_step0_kl": 1.3418612681448394e-06,
     "max_lp_drift": 0.08814725279808044,
     "init_rew": 0.251953125,
@@ -95,8 +99,8 @@
   },
   "arm_b_zerodrift_intrl": {
     "arm": "ZeroDrift_IntRL_52M",
-    "wall_s": 63.627135281974915,
-    "tok_per_s": 2414.064366080516,
+    "wall_s": 34.248459002003074,
+    "tok_per_s": 4484.873319147482,
     "max_step0_kl": 0.0,
     "max_q16_diff": 0,
     "init_rew": 0.22109374403953552,
@@ -106,8 +110,8 @@
   },
   "arm_c_bitplane_qes_v2": {
     "arm": "BitPlane_QES_v2_52M",
-    "wall_s": 119.07668894398375,
-    "tok_per_s": 108837.42330202567,
+    "wall_s": 65.34074249002151,
+    "tok_per_s": 198344.8535495167,
     "init_rew": 0.3112022569444444,
     "final_rew": 0.2660720486111111,
     "heldout_pass1": 0.1640625,

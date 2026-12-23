@@ -28,7 +28,10 @@ torch::Tensor s4_gemm_dense_sm86(
     int64_t split_k,
     c10::optional<torch::Tensor> X1_hot_opt,
     c10::optional<torch::Tensor> W_hot_opt,
-    bool out_int32) {
+    bool out_int32,
+    int64_t mul_q16,
+    int64_t out_rshift,
+    c10::optional<torch::Tensor> residual_opt) {
     check_cuda_2d(X_packed, torch::kUInt8, "X_packed");
     check_cuda_2d(W_packed, torch::kUInt8, "W_packed");
     TORCH_CHECK(X_packed.device() == W_packed.device(), "Device mismatch");
@@ -58,6 +61,14 @@ torch::Tensor s4_gemm_dense_sm86(
         }
     }
 
+    const int64_t* res_ptr = nullptr;
+    if (residual_opt.has_value()) {
+        const auto& R = residual_opt.value();
+        TORCH_CHECK(R.is_cuda() && R.is_contiguous() && R.scalar_type() == torch::kInt64 && R.numel() == (int64_t)M * N,
+                    "residual must be contiguous int64 CUDA tensor of size M*N");
+        res_ptr = R.data_ptr<int64_t>();
+    }
+
     c10::cuda::CUDAGuard guard(X_packed.device());
     int dev = X_packed.device().index();
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
@@ -66,18 +77,6 @@ torch::Tensor s4_gemm_dense_sm86(
     int total_k_tiles = (K + 127) / 128;
     int eff_split_k = std::max<int>(1, std::min<int>((int)split_k, total_k_tiles));
 
-    if (out_int32 && eff_split_k == 1) {
-        torch::Tensor Y = torch::empty({M, N},
-            torch::TensorOptions().dtype(torch::kInt32).device(X_packed.device()));
-        int err = launch_s4_gemm_dense_sm86(
-            X_packed.data_ptr<uint8_t>(), W_packed.data_ptr<uint8_t>(),
-            x1_ptr, wh_ptr, nullptr, Y.data_ptr<int32_t>(), nullptr,
-            M, N, K, K_hot, 1, dev, stream);
-        check_cuda_err(err, "launch_s4_gemm_dense_sm86");
-        return Y;
-    }
-
-    torch::Tensor Y = torch::empty({M, N}, i64_opts);
     torch::Tensor partials;
     int64_t* partials_ptr = nullptr;
     if (eff_split_k > 1) {
@@ -85,6 +84,18 @@ torch::Tensor s4_gemm_dense_sm86(
         partials_ptr = partials.data_ptr<int64_t>();
     }
 
+    if (out_int32) {
+        torch::Tensor Y = torch::empty({M, N},
+            torch::TensorOptions().dtype(torch::kInt32).device(X_packed.device()));
+        int err = launch_s4_gemm_dense_sm86(
+            X_packed.data_ptr<uint8_t>(), W_packed.data_ptr<uint8_t>(),
+            x1_ptr, wh_ptr, nullptr, Y.data_ptr<int32_t>(), partials_ptr,
+            M, N, K, K_hot, eff_split_k, mul_q16, (int)out_rshift, res_ptr, dev, stream);
+        check_cuda_err(err, "launch_s4_gemm_dense_sm86");
+        return Y;
+    }
+
+    torch::Tensor Y = torch::empty({M, N}, i64_opts);
     int err = launch_s4_gemm_dense_sm86(
         X_packed.data_ptr<uint8_t>(),
         W_packed.data_ptr<uint8_t>(),
@@ -92,7 +103,7 @@ torch::Tensor s4_gemm_dense_sm86(
         Y.data_ptr<int64_t>(),
         nullptr,
         partials_ptr,
-        M, N, K, K_hot, eff_split_k, dev, stream);
+        M, N, K, K_hot, eff_split_k, mul_q16, (int)out_rshift, res_ptr, dev, stream);
     check_cuda_err(err, "launch_s4_gemm_dense_sm86");
     return Y;
 }
@@ -105,7 +116,10 @@ torch::Tensor s4_gemm_sparse_sm86(
     c10::optional<torch::Tensor> X1_hot_opt,
     c10::optional<torch::Tensor> W_hot_comp_opt,
     c10::optional<torch::Tensor> E_hot_meta_opt,
-    bool out_int32) {
+    bool out_int32,
+    int64_t mul_q16,
+    int64_t out_rshift,
+    c10::optional<torch::Tensor> residual_opt) {
     check_cuda_2d(X_packed, torch::kUInt8, "X_packed");
     check_cuda_2d(W_comp, torch::kUInt8, "W_comp");
     TORCH_CHECK(E_meta.is_cuda() && E_meta.is_contiguous(), "E_meta must be contiguous CUDA tensor");
@@ -145,6 +159,14 @@ torch::Tensor s4_gemm_sparse_sm86(
         }
     }
 
+    const int64_t* res_ptr = nullptr;
+    if (residual_opt.has_value()) {
+        const auto& R = residual_opt.value();
+        TORCH_CHECK(R.is_cuda() && R.is_contiguous() && R.scalar_type() == torch::kInt64 && R.numel() == (int64_t)M * N,
+                    "residual must be contiguous int64 CUDA tensor of size M*N");
+        res_ptr = R.data_ptr<int64_t>();
+    }
+
     c10::cuda::CUDAGuard guard(X_packed.device());
     int dev = X_packed.device().index();
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
@@ -153,19 +175,6 @@ torch::Tensor s4_gemm_sparse_sm86(
     int total_k_tiles = K / 128;
     int eff_split_k = std::max<int>(1, std::min<int>((int)split_k, total_k_tiles));
 
-    if (out_int32 && eff_split_k == 1) {
-        torch::Tensor Y = torch::empty({M, N},
-            torch::TensorOptions().dtype(torch::kInt32).device(X_packed.device()));
-        int err = launch_s4_gemm_sparse_sm86(
-            X_packed.data_ptr<uint8_t>(), W_comp.data_ptr<uint8_t>(),
-            reinterpret_cast<const uint32_t*>(E_meta.data_ptr<int32_t>()),
-            x1_ptr, wh_ptr, eh_ptr, nullptr, Y.data_ptr<int32_t>(), nullptr,
-            M, N, K, K_hot, 1, dev, stream);
-        check_cuda_err(err, "launch_s4_gemm_sparse_sm86");
-        return Y;
-    }
-
-    torch::Tensor Y = torch::empty({M, N}, i64_opts);
     torch::Tensor partials;
     int64_t* partials_ptr = nullptr;
     if (eff_split_k > 1) {
@@ -173,6 +182,19 @@ torch::Tensor s4_gemm_sparse_sm86(
         partials_ptr = partials.data_ptr<int64_t>();
     }
 
+    if (out_int32) {
+        torch::Tensor Y = torch::empty({M, N},
+            torch::TensorOptions().dtype(torch::kInt32).device(X_packed.device()));
+        int err = launch_s4_gemm_sparse_sm86(
+            X_packed.data_ptr<uint8_t>(), W_comp.data_ptr<uint8_t>(),
+            reinterpret_cast<const uint32_t*>(E_meta.data_ptr<int32_t>()),
+            x1_ptr, wh_ptr, eh_ptr, nullptr, Y.data_ptr<int32_t>(), partials_ptr,
+            M, N, K, K_hot, eff_split_k, mul_q16, (int)out_rshift, res_ptr, dev, stream);
+        check_cuda_err(err, "launch_s4_gemm_sparse_sm86");
+        return Y;
+    }
+
+    torch::Tensor Y = torch::empty({M, N}, i64_opts);
     int err = launch_s4_gemm_sparse_sm86(
         X_packed.data_ptr<uint8_t>(),
         W_comp.data_ptr<uint8_t>(),
@@ -181,7 +203,7 @@ torch::Tensor s4_gemm_sparse_sm86(
         Y.data_ptr<int64_t>(),
         nullptr,
         partials_ptr,
-        M, N, K, K_hot, eff_split_k, dev, stream);
+        M, N, K, K_hot, eff_split_k, mul_q16, (int)out_rshift, res_ptr, dev, stream);
     check_cuda_err(err, "launch_s4_gemm_sparse_sm86");
     return Y;
 }
@@ -192,7 +214,10 @@ torch::Tensor s4_gemm_dense_sm75(
     int64_t split_k,
     c10::optional<torch::Tensor> X1_hot_opt,
     c10::optional<torch::Tensor> W_hot_opt,
-    bool out_int32) {
+    bool out_int32,
+    int64_t mul_q16,
+    int64_t out_rshift,
+    c10::optional<torch::Tensor> residual_opt) {
     check_cuda_2d(X_packed, torch::kUInt8, "X_packed");
     check_cuda_2d(W_packed, torch::kUInt8, "W_packed");
     TORCH_CHECK(X_packed.device() == W_packed.device(), "Device mismatch");
@@ -222,6 +247,14 @@ torch::Tensor s4_gemm_dense_sm75(
         }
     }
 
+    const int64_t* res_ptr = nullptr;
+    if (residual_opt.has_value()) {
+        const auto& R = residual_opt.value();
+        TORCH_CHECK(R.is_cuda() && R.is_contiguous() && R.scalar_type() == torch::kInt64 && R.numel() == (int64_t)M * N,
+                    "residual must be contiguous int64 CUDA tensor of size M*N");
+        res_ptr = R.data_ptr<int64_t>();
+    }
+
     c10::cuda::CUDAGuard guard(X_packed.device());
     int dev = X_packed.device().index();
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
@@ -230,18 +263,6 @@ torch::Tensor s4_gemm_dense_sm75(
     int total_k_tiles = (K + 127) / 128;
     int eff_split_k = std::max<int>(1, std::min<int>((int)split_k, total_k_tiles));
 
-    if (out_int32 && eff_split_k == 1) {
-        torch::Tensor Y = torch::empty({M, N},
-            torch::TensorOptions().dtype(torch::kInt32).device(X_packed.device()));
-        int err = launch_s4_gemm_dense_sm75(
-            X_packed.data_ptr<uint8_t>(), W_packed.data_ptr<uint8_t>(),
-            x1_ptr, wh_ptr, nullptr, Y.data_ptr<int32_t>(), nullptr,
-            M, N, K, K_hot, 1, dev, stream);
-        check_cuda_err(err, "launch_s4_gemm_dense_sm75");
-        return Y;
-    }
-
-    torch::Tensor Y = torch::empty({M, N}, i64_opts);
     torch::Tensor partials;
     int64_t* partials_ptr = nullptr;
     if (eff_split_k > 1) {
@@ -249,6 +270,18 @@ torch::Tensor s4_gemm_dense_sm75(
         partials_ptr = partials.data_ptr<int64_t>();
     }
 
+    if (out_int32) {
+        torch::Tensor Y = torch::empty({M, N},
+            torch::TensorOptions().dtype(torch::kInt32).device(X_packed.device()));
+        int err = launch_s4_gemm_dense_sm75(
+            X_packed.data_ptr<uint8_t>(), W_packed.data_ptr<uint8_t>(),
+            x1_ptr, wh_ptr, nullptr, Y.data_ptr<int32_t>(), partials_ptr,
+            M, N, K, K_hot, eff_split_k, mul_q16, (int)out_rshift, res_ptr, dev, stream);
+        check_cuda_err(err, "launch_s4_gemm_dense_sm75");
+        return Y;
+    }
+
+    torch::Tensor Y = torch::empty({M, N}, i64_opts);
     int err = launch_s4_gemm_dense_sm75(
         X_packed.data_ptr<uint8_t>(),
         W_packed.data_ptr<uint8_t>(),
@@ -256,7 +289,7 @@ torch::Tensor s4_gemm_dense_sm75(
         Y.data_ptr<int64_t>(),
         nullptr,
         partials_ptr,
-        M, N, K, K_hot, eff_split_k, dev, stream);
+        M, N, K, K_hot, eff_split_k, mul_q16, (int)out_rshift, res_ptr, dev, stream);
     check_cuda_err(err, "launch_s4_gemm_dense_sm75");
     return Y;
 }
@@ -452,31 +485,86 @@ std::tuple<torch::Tensor, torch::Tensor> qes_generate_perturbation_s4(
 }
 
 torch::Tensor int_rmsnorm(
-    torch::Tensor x_i64,
+    torch::Tensor x_in,
     torch::Tensor gamma_q12,
     int64_t eps_int,
     int64_t out_rshift) {
-    check_cuda_2d(x_i64, torch::kInt64, "x_i64");
+    TORCH_CHECK(x_in.is_cuda() && x_in.is_contiguous() && x_in.dim() == 2 &&
+                (x_in.scalar_type() == torch::kInt64 || x_in.scalar_type() == torch::kInt32),
+                "x_in must be 2D contiguous int64 or int32 CUDA tensor");
     TORCH_CHECK(gamma_q12.is_cuda() && gamma_q12.is_contiguous() &&
                 gamma_q12.scalar_type() == torch::kInt32 && gamma_q12.dim() == 1,
                 "gamma_q12 must be 1D contiguous int32 CUDA tensor");
-    int M = (int)x_i64.size(0);
-    int D = (int)x_i64.size(1);
+    int M = (int)x_in.size(0);
+    int D = (int)x_in.size(1);
     TORCH_CHECK((int)gamma_q12.size(0) == D, "gamma_q12 size mismatch");
 
-    c10::cuda::CUDAGuard guard(x_i64.device());
-    int dev = x_i64.device().index();
+    c10::cuda::CUDAGuard guard(x_in.device());
+    int dev = x_in.device().index();
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
 
     torch::Tensor out = torch::empty({M, D},
-        torch::TensorOptions().dtype(torch::kInt32).device(x_i64.device()));
-    int err = launch_int_rmsnorm(
-        x_i64.data_ptr<int64_t>(),
-        gamma_q12.data_ptr<int32_t>(),
-        out.data_ptr<int32_t>(),
-        M, D, (uint64_t)std::max<int64_t>(1, eps_int), (int)out_rshift, dev, stream);
+        torch::TensorOptions().dtype(torch::kInt32).device(x_in.device()));
+    int err = (x_in.scalar_type() == torch::kInt64)
+        ? launch_int_rmsnorm(
+            x_in.data_ptr<int64_t>(), gamma_q12.data_ptr<int32_t>(),
+            out.data_ptr<int32_t>(), M, D, (uint64_t)std::max<int64_t>(1, eps_int), (int)out_rshift, dev, stream)
+        : launch_int_rmsnorm_i32(
+            x_in.data_ptr<int32_t>(), gamma_q12.data_ptr<int32_t>(),
+            out.data_ptr<int32_t>(), M, D, (uint64_t)std::max<int64_t>(1, eps_int), (int)out_rshift, dev, stream);
     check_cuda_err(err, "launch_int_rmsnorm");
     return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> int_rmsnorm_slice_radix16(
+    torch::Tensor x_in,
+    torch::Tensor gamma_q12,
+    torch::Tensor hot_group_idx,
+    torch::Tensor is_hot_group,
+    int64_t eps_int,
+    int64_t out_rshift) {
+    TORCH_CHECK(x_in.is_cuda() && x_in.is_contiguous() && x_in.dim() == 2 &&
+                (x_in.scalar_type() == torch::kInt64 || x_in.scalar_type() == torch::kInt32),
+                "x_in must be 2D contiguous int64 or int32 CUDA tensor");
+    TORCH_CHECK(gamma_q12.is_cuda() && gamma_q12.is_contiguous() &&
+                gamma_q12.scalar_type() == torch::kInt32 && gamma_q12.dim() == 1,
+                "gamma_q12 must be 1D contiguous int32 CUDA tensor");
+    TORCH_CHECK(hot_group_idx.is_cuda() && hot_group_idx.is_contiguous() &&
+                hot_group_idx.scalar_type() == torch::kInt32, "hot_group_idx must be int32 CUDA");
+    TORCH_CHECK(is_hot_group.is_cuda() && is_hot_group.is_contiguous() &&
+                is_hot_group.scalar_type() == torch::kUInt8, "is_hot_group must be uint8 CUDA");
+    int M = (int)x_in.size(0);
+    int D = (int)x_in.size(1);
+    int K_hot = (int)hot_group_idx.numel() * 8;
+    TORCH_CHECK((int)gamma_q12.size(0) == D && D % 8 == 0 && (int)is_hot_group.numel() == D / 8,
+                "int_rmsnorm_slice_radix16 shape mismatch");
+
+    if (D > 4096) {
+        torch::Tensor xn = int_rmsnorm(x_in, gamma_q12, eps_int, out_rshift);
+        return slice_radix16_hot_planes(xn, hot_group_idx, is_hot_group);
+    }
+
+    c10::cuda::CUDAGuard guard(x_in.device());
+    int dev = x_in.device().index();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+
+    auto u8_opts = torch::TensorOptions().dtype(torch::kUInt8).device(x_in.device());
+    torch::Tensor X0 = torch::empty({M, D / 2}, u8_opts);
+    torch::Tensor X1_hot = torch::empty({M, K_hot / 2}, u8_opts);
+
+    int err = (x_in.scalar_type() == torch::kInt64)
+        ? launch_int_rmsnorm_slice_radix16_i64(
+            x_in.data_ptr<int64_t>(), gamma_q12.data_ptr<int32_t>(),
+            hot_group_idx.data_ptr<int32_t>(), is_hot_group.data_ptr<uint8_t>(),
+            X0.data_ptr<uint8_t>(), X1_hot.data_ptr<uint8_t>(),
+            M, D, K_hot, (uint64_t)std::max<int64_t>(1, eps_int), (int)out_rshift, dev, stream)
+        : launch_int_rmsnorm_slice_radix16_i32(
+            x_in.data_ptr<int32_t>(), gamma_q12.data_ptr<int32_t>(),
+            hot_group_idx.data_ptr<int32_t>(), is_hot_group.data_ptr<uint8_t>(),
+            X0.data_ptr<uint8_t>(), X1_hot.data_ptr<uint8_t>(),
+            M, D, K_hot, (uint64_t)std::max<int64_t>(1, eps_int), (int)out_rshift, dev, stream);
+    check_cuda_err(err, "launch_int_rmsnorm_slice_radix16");
+    return std::make_tuple(X0, X1_hot);
 }
 
 torch::Tensor int_silu(torch::Tensor x_q10) {
@@ -494,27 +582,30 @@ torch::Tensor int_silu(torch::Tensor x_q10) {
 }
 
 torch::Tensor int_swiglu(
-    torch::Tensor gate_i64,
-    torch::Tensor up_i64,
+    torch::Tensor gate_in,
+    torch::Tensor up_in,
     int64_t in_rshift,
     int64_t out_rshift) {
-    TORCH_CHECK(gate_i64.is_cuda() && gate_i64.is_contiguous() && gate_i64.scalar_type() == torch::kInt64,
-                "gate_i64 must be contiguous int64 CUDA tensor");
-    TORCH_CHECK(up_i64.is_cuda() && up_i64.is_contiguous() && up_i64.scalar_type() == torch::kInt64,
-                "up_i64 must be contiguous int64 CUDA tensor");
-    TORCH_CHECK(gate_i64.sizes() == up_i64.sizes(), "Shape mismatch");
+    TORCH_CHECK(gate_in.is_cuda() && gate_in.is_contiguous() &&
+                (gate_in.scalar_type() == torch::kInt64 || gate_in.scalar_type() == torch::kInt32),
+                "gate_in must be contiguous int64 or int32 CUDA tensor");
+    TORCH_CHECK(up_in.is_cuda() && up_in.is_contiguous() && up_in.scalar_type() == gate_in.scalar_type(),
+                "up_in must match gate_in dtype");
+    TORCH_CHECK(gate_in.sizes() == up_in.sizes(), "Shape mismatch");
 
-    c10::cuda::CUDAGuard guard(gate_i64.device());
-    int dev = gate_i64.device().index();
+    c10::cuda::CUDAGuard guard(gate_in.device());
+    int dev = gate_in.device().index();
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
 
-    torch::Tensor out = torch::empty(gate_i64.sizes(),
-        torch::TensorOptions().dtype(torch::kInt32).device(gate_i64.device()));
-    int err = launch_int_swiglu(
-        gate_i64.data_ptr<int64_t>(),
-        up_i64.data_ptr<int64_t>(),
-        out.data_ptr<int32_t>(),
-        gate_i64.numel(), (int)in_rshift, (int)out_rshift, dev, stream);
+    torch::Tensor out = torch::empty(gate_in.sizes(),
+        torch::TensorOptions().dtype(torch::kInt32).device(gate_in.device()));
+    int err = (gate_in.scalar_type() == torch::kInt64)
+        ? launch_int_swiglu(
+            gate_in.data_ptr<int64_t>(), up_in.data_ptr<int64_t>(),
+            out.data_ptr<int32_t>(), gate_in.numel(), (int)in_rshift, (int)out_rshift, dev, stream)
+        : launch_int_swiglu_i32(
+            gate_in.data_ptr<int32_t>(), up_in.data_ptr<int32_t>(),
+            out.data_ptr<int32_t>(), gate_in.numel(), (int)in_rshift, (int)out_rshift, dev, stream);
     check_cuda_err(err, "launch_int_swiglu");
     return out;
 }
@@ -578,6 +669,46 @@ torch::Tensor int_causal_attention(
     return out;
 }
 
+torch::Tensor int_causal_attention_bthd(
+    torch::Tensor Q_q10,
+    torch::Tensor K_q10,
+    torch::Tensor V_q12,
+    int64_t q_offset) {
+    TORCH_CHECK(Q_q10.is_cuda() && Q_q10.is_contiguous() && Q_q10.dim() == 4 &&
+                (Q_q10.scalar_type() == torch::kInt32 || Q_q10.scalar_type() == torch::kInt64),
+                "Q_q10 must be 4D contiguous int32/int64 CUDA tensor [B, T_q, H, 64]");
+    TORCH_CHECK(K_q10.is_cuda() && K_q10.is_contiguous() && K_q10.dim() == 4 && K_q10.scalar_type() == Q_q10.scalar_type(),
+                "K_q10 must match Q_q10 dtype and be [B, T_kv, H, 64]");
+    TORCH_CHECK(V_q12.is_cuda() && V_q12.is_contiguous() && V_q12.dim() == 4 && V_q12.scalar_type() == Q_q10.scalar_type(),
+                "V_q12 must match Q_q10 dtype and be [B, T_kv, H, 64]");
+    int B = (int)Q_q10.size(0);
+    int T_q = (int)Q_q10.size(1);
+    int H = (int)Q_q10.size(2);
+    int D_h = (int)Q_q10.size(3);
+    int T_kv = (int)K_q10.size(1);
+    TORCH_CHECK(D_h == 64 && K_q10.size(3) == 64 && V_q12.size(3) == 64, "head_dim must be 64");
+    TORCH_CHECK((int)K_q10.size(0) == B && (int)K_q10.size(2) == H &&
+                (int)V_q12.size(0) == B && (int)V_q12.size(1) == T_kv && (int)V_q12.size(2) == H,
+                "Q/K/V BTHD shape mismatch");
+    TORCH_CHECK(T_kv <= 1024, "int_causal_attention_bthd supports T_kv <= 1024");
+
+    c10::cuda::CUDAGuard guard(Q_q10.device());
+    int dev = Q_q10.device().index();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+
+    torch::Tensor out = torch::empty({B, T_q, H, 64},
+        torch::TensorOptions().dtype(Q_q10.scalar_type()).device(Q_q10.device()));
+    int err = (Q_q10.scalar_type() == torch::kInt32)
+        ? launch_int_causal_attention_bthd_i32(
+            Q_q10.data_ptr<int32_t>(), K_q10.data_ptr<int32_t>(), V_q12.data_ptr<int32_t>(),
+            out.data_ptr<int32_t>(), B, T_q, T_kv, H, (int)q_offset, dev, stream)
+        : launch_int_causal_attention_bthd_i64(
+            Q_q10.data_ptr<int64_t>(), K_q10.data_ptr<int64_t>(), V_q12.data_ptr<int64_t>(),
+            out.data_ptr<int64_t>(), B, T_q, T_kv, H, (int)q_offset, dev, stream);
+    check_cuda_err(err, "launch_int_causal_attention_bthd");
+    return out;
+}
+
 torch::Tensor qes_generate_lowrank_rademacher(
     int64_t rows, int64_t rank,
     uint64_t seed, uint64_t step,
@@ -636,18 +767,21 @@ torch::Tensor qes_lowrank_apply_i64(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "Native sm_75 + sm_86 s4.s4->s32->s64 Tensor Core MMA & deterministic integer ops";
     m.def("s4_gemm_dense_sm86", &s4_gemm_dense_sm86,
-          "sm_86 native dense mma.sync.m16n8k64.s32.s4.s4.s32 -> int64/int32 (with optional fused hot plane)",
+          "sm_86 native dense mma.sync.m16n8k64.s32.s4.s4.s32 -> int64/int32 (with optional fused hot plane + Q16/residual epilogue)",
           py::arg("X_packed"), py::arg("W_packed"), py::arg("split_k") = 1,
-          py::arg("X1_hot") = py::none(), py::arg("W_hot") = py::none(), py::arg("out_int32") = false);
+          py::arg("X1_hot") = py::none(), py::arg("W_hot") = py::none(), py::arg("out_int32") = false,
+          py::arg("mul_q16") = 0, py::arg("out_rshift") = 16, py::arg("residual") = py::none());
     m.def("s4_gemm_sparse_sm86", &s4_gemm_sparse_sm86,
-          "sm_86 native 2:4 sparse mma.sp.m16n8k128.s32.s4.s4.s32 -> int64/int32 (with optional fused hot plane)",
+          "sm_86 native 2:4 sparse mma.sp.m16n8k128.s32.s4.s4.s32 -> int64/int32 (with optional fused hot plane + Q16/residual epilogue)",
           py::arg("X_packed"), py::arg("W_comp"), py::arg("E_meta"), py::arg("split_k") = 1,
           py::arg("X1_hot") = py::none(), py::arg("W_hot_comp") = py::none(), py::arg("E_hot_meta") = py::none(),
-          py::arg("out_int32") = false);
+          py::arg("out_int32") = false,
+          py::arg("mul_q16") = 0, py::arg("out_rshift") = 16, py::arg("residual") = py::none());
     m.def("s4_gemm_dense_sm75", &s4_gemm_dense_sm75,
-          "sm_75 native dense mma.sync.m8n8k32.s32.s4.s4.s32 -> int64/int32 (with optional fused hot plane)",
+          "sm_75 native dense mma.sync.m8n8k32.s32.s4.s4.s32 -> int64/int32 (with optional fused hot plane + Q16/residual epilogue)",
           py::arg("X_packed"), py::arg("W_packed"), py::arg("split_k") = 1,
-          py::arg("X1_hot") = py::none(), py::arg("W_hot") = py::none(), py::arg("out_int32") = false);
+          py::arg("X1_hot") = py::none(), py::arg("W_hot") = py::none(), py::arg("out_int32") = false,
+          py::arg("mul_q16") = 0, py::arg("out_rshift") = 16, py::arg("residual") = py::none());
     m.def("add_shifted_i64", &add_shifted_i64,
           "Exact int64 base +/- (delta << shift_left)",
           py::arg("base"), py::arg("delta"), py::arg("shift_left") = 4, py::arg("sign") = 1);
@@ -664,18 +798,25 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("N"), py::arg("K"), py::arg("seed"), py::arg("step"),
           py::arg("max_mag") = 1, py::arg("device_idx") = 0, py::arg("E_meta") = py::none());
     m.def("int_rmsnorm", &int_rmsnorm,
-          "100% deterministic pure-integer RMSNorm (zero float SFUs)",
-          py::arg("x_i64"), py::arg("gamma_q12"), py::arg("eps_int") = 1, py::arg("out_rshift") = 18);
+          "100% deterministic pure-integer RMSNorm (zero float SFUs, supports int64/int32 input)",
+          py::arg("x_in"), py::arg("gamma_q12"), py::arg("eps_int") = 1, py::arg("out_rshift") = 18);
+    m.def("int_rmsnorm_slice_radix16", &int_rmsnorm_slice_radix16,
+          "Fused deterministic RMSNorm + Radix-16 hot-plane slicer (zero intermediate int32 DRAM!)",
+          py::arg("x_in"), py::arg("gamma_q12"), py::arg("hot_group_idx"), py::arg("is_hot_group"),
+          py::arg("eps_int") = 1, py::arg("out_rshift") = 18);
     m.def("int_silu", &int_silu,
           "100% deterministic pure-integer piecewise-linear LUT SiLU (Q10 -> Q10)");
     m.def("int_swiglu", &int_swiglu,
-          "100% deterministic pure-integer SwiGLU (zero float SFUs)",
-          py::arg("gate_i64"), py::arg("up_i64"), py::arg("in_rshift") = 0, py::arg("out_rshift") = 10);
+          "100% deterministic pure-integer SwiGLU (zero float SFUs, supports int64/int32 input)",
+          py::arg("gate_in"), py::arg("up_in"), py::arg("in_rshift") = 0, py::arg("out_rshift") = 10);
     m.def("int_logsoftmax", &int_logsoftmax,
           "100% deterministic pure-integer LogSoftmax (Q10 logits -> Q16 logprobs)",
           py::arg("logits_i64"), py::arg("in_rshift") = 0);
     m.def("int_causal_attention", &int_causal_attention,
-          "100% deterministic zero-SFU fused integer causal attention (D_h=64, supports KV-cache q_offset)",
+          "100% deterministic zero-SFU fused integer causal attention [B,H,T,64] (supports KV-cache q_offset)",
+          py::arg("Q_q10"), py::arg("K_q10"), py::arg("V_q12"), py::arg("q_offset") = 0);
+    m.def("int_causal_attention_bthd", &int_causal_attention_bthd,
+          "Direct [B,T,H,64] zero-transpose deterministic integer causal attention (int32/int64, exact int64 accum)",
           py::arg("Q_q10"), py::arg("K_q10"), py::arg("V_q12"), py::arg("q_offset") = 0);
     m.def("qes_generate_lowrank_rademacher", &qes_generate_lowrank_rademacher,
           "BitPlane-QES v2 deterministic SplitMix64 low-rank Rademacher {-1,+1} factor generator",

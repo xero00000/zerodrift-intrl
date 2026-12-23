@@ -24,6 +24,9 @@ int launch_s4_gemm_dense_sm86(
     int64_t* partials,
     int M, int N, int K, int K_hot,
     int split_k,
+    int64_t mul_q16,
+    int out_rshift,
+    const int64_t* residual_i64,
     int device_id,
     cudaStream_t stream);
 
@@ -39,6 +42,9 @@ int launch_s4_gemm_sparse_sm86(
     int64_t* partials,
     int M, int N, int K, int K_hot,
     int split_k,
+    int64_t mul_q16,
+    int out_rshift,
+    const int64_t* residual_i64,
     int device_id,
     cudaStream_t stream);
 
@@ -52,6 +58,9 @@ int launch_s4_gemm_dense_sm75(
     int64_t* partials,
     int M, int N, int K, int K_hot,
     int split_k,
+    int64_t mul_q16,
+    int out_rshift,
+    const int64_t* residual_i64,
     int device_id,
     cudaStream_t stream);
 
@@ -135,6 +144,42 @@ int launch_int_rmsnorm(
     int device_id,
     cudaStream_t stream);
 
+int launch_int_rmsnorm_i32(
+    const int32_t* x_i32,
+    const int32_t* gamma_q12,
+    int32_t* out_i32,
+    int M, int D,
+    uint64_t eps_int,
+    int out_rshift,
+    int device_id,
+    cudaStream_t stream);
+
+int launch_int_rmsnorm_slice_radix16_i64(
+    const int64_t* x_i64,
+    const int32_t* gamma_q12,
+    const int32_t* hot_group_idx,
+    const uint8_t* is_hot_group,
+    uint8_t* X0_packed,
+    uint8_t* X1_hot_packed,
+    int M, int D, int K_hot,
+    uint64_t eps_int,
+    int out_rshift,
+    int device_id,
+    cudaStream_t stream);
+
+int launch_int_rmsnorm_slice_radix16_i32(
+    const int32_t* x_i32,
+    const int32_t* gamma_q12,
+    const int32_t* hot_group_idx,
+    const uint8_t* is_hot_group,
+    uint8_t* X0_packed,
+    uint8_t* X1_hot_packed,
+    int M, int D, int K_hot,
+    uint64_t eps_int,
+    int out_rshift,
+    int device_id,
+    cudaStream_t stream);
+
 int launch_int_silu(
     const int32_t* x_q10,
     int32_t* out_q10,
@@ -145,6 +190,16 @@ int launch_int_silu(
 int launch_int_swiglu(
     const int64_t* gate_i64,
     const int64_t* up_i64,
+    int32_t* out_i32,
+    int64_t numel,
+    int in_rshift,
+    int out_rshift,
+    int device_id,
+    cudaStream_t stream);
+
+int launch_int_swiglu_i32(
+    const int32_t* gate_i32,
+    const int32_t* up_i32,
     int32_t* out_i32,
     int64_t numel,
     int in_rshift,
@@ -166,6 +221,26 @@ int launch_int_causal_attention(
     const int64_t* V_q12,
     int64_t* out_q12,
     int B, int H, int T_q, int T_kv,
+    int q_offset,
+    int device_id,
+    cudaStream_t stream);
+
+int launch_int_causal_attention_bthd_i32(
+    const int32_t* Q_q10,
+    const int32_t* K_q10,
+    const int32_t* V_q12,
+    int32_t* out_q12,
+    int B, int T_q, int T_kv, int H,
+    int q_offset,
+    int device_id,
+    cudaStream_t stream);
+
+int launch_int_causal_attention_bthd_i64(
+    const int64_t* Q_q10,
+    const int64_t* K_q10,
+    const int64_t* V_q12,
+    int64_t* out_q12,
+    int B, int T_q, int T_kv, int H,
     int q_offset,
     int device_id,
     cudaStream_t stream);
