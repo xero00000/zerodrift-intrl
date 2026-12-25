@@ -5,6 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![CUDA Architectures](https://img.shields.io/badge/CUDA-sm__75%20%7C%20sm__80%20%7C%20sm__86-76B900.svg)](#hardware-support--honest-boundaries)
 [![Paper](https://img.shields.io/badge/Technical%20Paper-PAPER.md-6366F1.svg)](PAPER.md)
+[![Discord Community](https://img.shields.io/badge/Discord-Join%20ESE%20Community-5865F2.svg?logo=discord&logoColor=white)](https://discord.gg/A7cHGupjKx)
 
 > **Core Result:** Because integer multiplication satisfies $x \cdot 0 \equiv 0$ identically and `.s64` superaccumulation is strictly associative and commutative, a **2:4 structured-sparse Ampere batched learner** (`sm_86`, `mma.sp.sync.m16n8k128.s4`, `B=128`, `split-K=4`) and a **dense Turing single-sequence rollout worker** (`sm_75`, `mma.sync.m8n8k32.s4`, `B=1..2`, `split-K=1`) produce **bit-for-bit identical log-probabilities (`max_q16_diff == 0`, `Step-0 KL == 0.000000`)** across every layer — with **zero batch-invariance throughput tax** and up to **`4.22×` higher realized Tensor Core throughput** than FP16 (`705.8 TOPS` `int64` / `742.2 TOPS` `int32` across 3 consumer GPUs).
 
